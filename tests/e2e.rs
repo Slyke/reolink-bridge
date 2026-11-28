@@ -168,6 +168,8 @@ async fn local_broker_http_websocket_and_camera_controls() {
         jpeg: Some(jpeg),
         ..Default::default()
     });
+    // An identity read can lose its connection while other camera services are healthy.
+    mock.drop_uid_reply.store(true, Ordering::SeqCst);
     mock.ptz.store(true, Ordering::SeqCst);
     let baichuan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let baichuan_port = baichuan_listener.local_addr().unwrap().port();

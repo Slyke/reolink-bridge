@@ -5,6 +5,7 @@ use crate::{
     reolink::wire::{Device, Rejected, Session},
     xml,
 };
+use anyhow::{Context, Result};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HardwareId {
@@ -83,9 +84,16 @@ async fn native(
     device: &Device,
     session: &mut Session,
     soap: Option<HardwareId>,
-) -> Option<HardwareId> {
+) -> Result<Option<HardwareId>> {
     // A recorder can supply a channel-specific identity. Never use its chassis UID on another channel.
-    if let Ok(raw) = session.command(318, Some(device.channel), "").await
+    let channel = match session.command(318, Some(device.channel), "").await {
+        Ok(reply) => Some(reply),
+        Err(error) if crate::reolink::retry::transient(&error) => {
+            return Err(error).context("read channel hardware identity");
+        }
+        Err(_) => None,
+    };
+    if let Some(raw) = channel
         && let Ok(doc) = xml::document(&raw)
         && let Some(channel) = doc
             .descendants()
@@ -93,20 +101,21 @@ async fn native(
     {
         let serial = native_serial(channel);
         if let Some(uid) = xml::value(channel, "uid").and_then(HardwareId::uid) {
-            return Some(uid.with_serial(serial));
+            return Ok(Some(uid.with_serial(serial)));
         }
         if serial.is_some() {
-            return serial;
+            return Ok(serial);
         }
     }
     if device.channel != 0 {
-        return None;
+        return Ok(None);
     }
     let uid = match session.command(114, None, "").await {
-        Ok(raw) => Some(HardwareId::uid(xml::value(
-            xml::document(&raw).ok()?.root_element(),
-            "uid",
-        )?)?),
+        Ok(raw) => Some(
+            xml::value(xml::document(&raw)?.root_element(), "uid")
+                .and_then(HardwareId::uid)
+                .context("camera returned no usable Device UID")?,
+        ),
         Err(error)
             if error
                 .downcast_ref::<Rejected>()
@@ -114,23 +123,32 @@ async fn native(
         {
             None
         }
-        Err(_) => return None,
+        Err(error) => return Err(error).context("read camera Device UID"),
     };
-    let version = session.command(80, None, "").await.ok();
-    let serial =
-        soap.or_else(|| native_serial(xml::document(version.as_ref()?).ok()?.root_element()));
-    match uid {
+    let serial = if soap.is_some() {
+        soap
+    } else {
+        match session.command(80, None, "").await {
+            Ok(raw) if uid.is_some() => xml::document(&raw)
+                .ok()
+                .and_then(|doc| native_serial(doc.root_element())),
+            Ok(raw) => native_serial(xml::document(&raw)?.root_element()),
+            Err(error) if uid.is_none() => return Err(error).context("read camera serial number"),
+            Err(_) => None, // The serial alias is optional once the UID is verified.
+        }
+    };
+    Ok(match uid {
         Some(uid) => Some(uid.with_serial(serial)),
         None => serial,
-    }
+    })
 }
 
 pub async fn read(
     onvif: Option<&Onvif>,
     device: Option<&Device>,
     channel: u8,
-) -> Option<HardwareId> {
-    let read_onvif = async {
+) -> Result<Option<HardwareId>> {
+    let read_onvif = || async {
         if channel == 0 {
             onvif?.hardware_id().await
         } else {
@@ -138,13 +156,18 @@ pub async fn read(
         }
     };
     let Some(device) = device else {
-        return read_onvif.await;
+        return Ok(read_onvif().await);
     };
-    let (soap, session) = tokio::join!(read_onvif, device.connect());
-    let mut session = session.ok()?;
-    let id = native(device, &mut session, soap).await;
-    session.logout().await;
-    id
+    device
+        .read_retries
+        .read("identity", || async {
+            let (soap, session) = tokio::join!(read_onvif(), device.connect());
+            let mut session = session.context("connect to camera for hardware identity")?;
+            let id = native(device, &mut session, soap).await;
+            session.logout().await;
+            id
+        })
+        .await
 }
 
 #[cfg(test)]

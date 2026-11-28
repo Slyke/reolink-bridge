@@ -55,6 +55,7 @@ pub struct Camera {
     pub wifi_xml: Mutex<Option<String>>,
     pub speaker_volume: Mutex<Option<u8>>,
     pub drop_storage_reads: AtomicUsize,
+    pub drop_uid_reply: AtomicBool,
     pub storage_attempts: AtomicUsize,
     pub drop_move_reply: AtomicBool,
     pub formatted_slots: Mutex<Vec<u32>>,
@@ -227,6 +228,9 @@ impl Camera {
                         self.block_login.store(true, Ordering::SeqCst);
                     }
                     // The device can apply the write and close the connection without replying.
+                    return Ok(());
+                }
+                if command == 114 && self.drop_uid_reply.swap(false, Ordering::SeqCst) {
                     return Ok(());
                 }
                 if command == 102 {

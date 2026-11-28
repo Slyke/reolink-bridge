@@ -125,19 +125,32 @@ impl Hub {
     }
 
     pub fn identify(&self, id: &str, claim: Option<crate::identity::HardwareId>) {
+        self.report_identity(id, Ok(claim));
+    }
+
+    pub fn report_identity(
+        &self,
+        id: &str,
+        result: anyhow::Result<Option<crate::identity::HardwareId>>,
+    ) {
+        let (claim, cause) = match result {
+            Ok(claim) => (claim, None),
+            Err(error) => (None, Some(error)),
+        };
         let mut cameras = self.cameras.lock().unwrap();
-        if cameras[id].identified && cameras[id].claim == claim {
-            return;
-        }
         let camera = cameras.get_mut(id).unwrap();
-        if claim.is_none() {
+        let unchanged = camera.identified && camera.claim == claim;
+        if claim.is_none() && (!unchanged || cause.is_some()) {
             self.diagnostics.error(
                 "camera::identity",
                 "CAMERA_HARDWARE_ID_UNAVAILABLE",
                 None,
-                json!({"cameraId":id,"reason":"no-usable-identifier"}),
-                None,
+                json!({"cameraId":id,"reason":if cause.is_some() { "read-failed" } else { "no-usable-identifier" }}),
+                cause,
             );
+        }
+        if unchanged {
+            return;
         }
         camera.identified = true;
         camera.claim = claim;

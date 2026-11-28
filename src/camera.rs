@@ -210,7 +210,13 @@ impl CameraTask {
                 _ = self.stop.cancelled() => return,
                 result = crate::identity::read(self.onvif.as_ref(), self.baichuan.as_ref(), self.config.channel) => result,
             };
-            self.hub.identify(&self.config.id, identity);
+            if identity
+                .as_ref()
+                .is_err_and(crate::reolink::retry::transient)
+            {
+                refresh.reset_after(Duration::from_secs(10));
+            }
+            self.hub.report_identity(&self.config.id, identity);
             let onvif = async {
                 if let Some(onvif) = &self.onvif {
                     let discovery = onvif.discover().await;
