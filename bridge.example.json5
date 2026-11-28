@@ -8,6 +8,8 @@
     // password: "${CAMERA_BRIDGE_MQTT_PASSWORD}",
     // With an mqtts:// URL and a private CA or self-signed broker:
     // tls: { caFile: "./local-only/mqtt/broker-ca.pem" },
+    // For encrypted MQTT with certificate verification disabled:
+    // tls: { insecureSkipVerify: true },
   },
   http: {
     listen: "0.0.0.0:8080",

@@ -44,6 +44,8 @@ pub struct Mqtt {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MqttTls {
     pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
 }
 
 pub const MIN_SNAPSHOT_PAYLOAD_BYTES: usize = 4096;
@@ -670,6 +672,35 @@ mod tests {
                 .to_string();
             assert!(error.contains("api.targets.staging.initialPassword"));
         }
+    }
+
+    #[test]
+    fn mqtt_certificate_verification_bypass_requires_an_explicit_boolean_and_tls() {
+        let mut document = document(include_str!("../bridge.example.json5")).unwrap();
+        let environment = |_: &str| Some("fixture-secret".into());
+        document["mqtt"]["url"] = "mqtts://mqtt.example.net:8883".into();
+
+        for settings in [
+            serde_json::json!({}),
+            serde_json::json!({"caFile":"./local-only/broker-ca.pem"}),
+            serde_json::json!({"insecureSkipVerify":false}),
+        ] {
+            document["mqtt"]["tls"] = settings;
+            let config = parse(document.clone(), &environment).unwrap();
+            assert!(!config.mqtt.tls.unwrap().insecure_skip_verify);
+        }
+
+        document["mqtt"]["tls"] = serde_json::json!({"insecureSkipVerify":true});
+        let config = parse(document.clone(), &environment).unwrap();
+        assert!(config.mqtt.tls.unwrap().insecure_skip_verify);
+
+        document["mqtt"]["tls"]["insecureSkipVerify"] = "true".into();
+        assert!(parse(document.clone(), &environment).is_err());
+
+        document["mqtt"]["tls"]["insecureSkipVerify"] = true.into();
+        document["mqtt"]["url"] = "mqtt://mqtt.example.net:1883".into();
+        let error = parse(document, &environment).err().unwrap();
+        assert!(error.to_string().contains("mqtt.tls requires an mqtts URL"));
     }
 
     #[test]

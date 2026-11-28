@@ -165,6 +165,20 @@ async fn authenticates_https_wss_and_mqtt_tls() {
     check_readiness(&https, addr, false).await;
     stop(&mut wrong_name).await;
 
+    // Encryption-only mode accepts the same broker with no CA and a mismatched name.
+    config["mqtt"]["tls"] = json!({"insecureSkipVerify":true});
+    fs::write(&path, config.to_string()).unwrap();
+    let mut unverified = bridge(&path);
+    check_readiness(&https, addr, true).await;
+    stop(&mut unverified).await;
+
+    // Explicitly disabling the bypass restores certificate verification.
+    config["mqtt"]["tls"]["insecureSkipVerify"] = false.into();
+    fs::write(&path, config.to_string()).unwrap();
+    let mut verification_restored = bridge(&path);
+    check_readiness(&https, addr, false).await;
+    stop(&mut verification_restored).await;
+
     broker.kill().await.unwrap();
 }
 

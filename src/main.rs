@@ -185,12 +185,7 @@ async fn run(
     let https = tls::server(config.http.tls.as_ref(), tls_name, &local_tls_dir)
         .context("could not configure HTTPS")?;
     let mqtt_transport = if config.mqtt.url.scheme() == "mqtts" {
-        let ca_file = config
-            .mqtt
-            .tls
-            .as_ref()
-            .and_then(|tls| tls.ca_file.as_deref());
-        tls::mqtt_transport(ca_file).context("could not configure MQTT TLS")?
+        tls::mqtt_transport(config.mqtt.tls.as_ref()).context("could not configure MQTT TLS")?
     } else {
         rumqttc::Transport::tcp()
     };

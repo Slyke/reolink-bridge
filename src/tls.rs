@@ -9,12 +9,14 @@ use anyhow::{Context, Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
 use rustls::{
-    RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use tempfile::NamedTempFile;
 
-use crate::config::HttpTls;
+use crate::config::{HttpTls, MqttTls};
 
 #[derive(Default)]
 pub struct ServerTls {
@@ -54,27 +56,89 @@ pub fn server(
     })
 }
 
-pub fn mqtt_transport(ca_file: Option<&Path>) -> Result<rumqttc::Transport> {
-    let mut roots = RootCertStore::empty();
-    if let Some(path) = ca_file {
-        // Explicit trust for a private broker is scoped to this MQTT client.
-        for certificate in certificates(path)? {
-            roots
-                .add(certificate)
-                .context("invalid MQTT trust certificate")?;
-        }
+pub fn mqtt_transport(settings: Option<&MqttTls>) -> Result<rumqttc::Transport> {
+    let builder = rustls::ClientConfig::builder();
+    let config = if settings.is_some_and(|tls| tls.insecure_skip_verify) {
+        let verifier = UnverifiedServerCertificate {
+            provider: builder.crypto_provider().clone(),
+        };
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
     } else {
-        let native = rustls_native_certs::load_native_certs();
-        roots.add_parsable_certificates(native.certs);
-        ensure!(
-            !roots.is_empty(),
-            "no usable system trust certificates for MQTT TLS"
-        );
-    }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut roots = RootCertStore::empty();
+        if let Some(path) = settings.and_then(|tls| tls.ca_file.as_deref()) {
+            // Explicit trust for a private broker is scoped to this MQTT client.
+            for certificate in certificates(path)? {
+                roots
+                    .add(certificate)
+                    .context("invalid MQTT trust certificate")?;
+            }
+        } else {
+            let native = rustls_native_certs::load_native_certs();
+            roots.add_parsable_certificates(native.certs);
+            ensure!(
+                !roots.is_empty(),
+                "no usable system trust certificates for MQTT TLS"
+            );
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
     Ok(rumqttc::Transport::tls_with_config(config.into()))
+}
+
+#[derive(Debug)]
+struct UnverifiedServerCertificate {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for UnverifiedServerCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        // This opt-in mode skips certificate identity, validity, and trust checks.
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {

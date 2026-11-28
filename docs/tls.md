@@ -34,6 +34,22 @@ mosquitto_sub -V mqttv5 -h mqtt.example.net -p 8883 \
   --cafile ./local-only/mqtt/broker-ca.pem -v -t 'cameras/front-door/#'
 ```
 
+## MQTT TLS without a CA
+
+Set `mqtt.tls.insecureSkipVerify` to `true` for encrypted MQTT with certificate chain, hostname, and expiry checks disabled. This protects against passive network sniffing. The broker's identity is unchecked.
+
+```json5
+mqtt: {
+  url: "mqtts://mqtt.example.net:8883",
+  baseTopic: "cameras",
+  username: "camera-bridge",
+  password: "${CAMERA_BRIDGE_MQTT_PASSWORD}",
+  tls: { insecureSkipVerify: true },
+},
+```
+
+This mode requires no CA file or system trust store. `caFile` is unused when `insecureSkipVerify` is `true`. Set it to `false` or omit it to enable certificate verification with the configured CA or system trust store. The option applies to the bridge's MQTT client and requires an `mqtts://` URL. TLS handshake signatures and encryption stay enabled.
+
 ## Generate a certificate for HTTPS and WSS
 
 Providing `http.tls` without file paths generates an ECDSA P-256 key and a one-year self-signed server certificate on first start. Add every DNS name or IP that clients use to `serverNames`. If omitted, the bridge uses the advertised host, the concrete listen IP, or `localhost`, in that order.
@@ -53,6 +69,12 @@ The generated files are `./local-only/https/server.crt` and `./local-only/https/
 ```sh
 curl --fail-with-body --cacert ./local-only/https/server.crt \
   https://bridge.example.net:8443/livez
+```
+
+For encrypted HTTPS without installing the generated certificate, configure the client to skip certificate verification.
+
+```sh
+curl --fail-with-body --insecure https://bridge.example.net:8443/livez
 ```
 
 ```sh
