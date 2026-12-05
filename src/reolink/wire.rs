@@ -45,7 +45,7 @@ impl LiveStream {
 #[derive(Clone)]
 pub struct Device {
     pub read_retries: super::retry::ReadRetries,
-    pub host: String,
+    pub host: crate::addresses::Addresses,
     pub port: u16,
     pub username: String,
     pub password: String,
@@ -112,7 +112,7 @@ impl Device {
     pub async fn connect(&self) -> Result<Session> {
         let socket = timeout(
             TIMEOUT,
-            TcpStream::connect((self.host.trim_matches(['[', ']']), self.port)),
+            TcpStream::connect((self.host.current().trim_matches(['[', ']']), self.port)),
         )
         .await??;
         let mut session = Session {

@@ -1,3 +1,4 @@
+mod addresses;
 mod api;
 mod camera;
 mod config;
@@ -231,6 +232,7 @@ async fn run(
                     http::NativeParser::Cgi(camera.channel),
                     None,
                     Some(reolink::cgi::Webhook {
+                        hosts: camera.host.clone(),
                         client: client.clone(),
                         base: settings.cgi_base_url.context("missing CGI base URL")?,
                         consumer: target,
@@ -301,6 +303,8 @@ async fn run(
         let control_device = baichuan.clone();
 
         let (controller, worker) = CameraTask {
+            last_identity: api.known_identity(&id).map(|hardware| hardware.value),
+            recovery: api.address_recovery.subscribe(),
             config: camera,
             onvif,
             baichuan,

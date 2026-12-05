@@ -1,4 +1,7 @@
 {
+  "reolink-bridge-CAMERA_ADDRESS_FALLBACK": "Camera is using a fallback address.",
+  "reolink-bridge-CAMERA_ADDRESS_SELECTED": "Camera connected to its first configured address.",
+  "reolink-bridge-API_ADDRESS_RECOVERY_INVALID": "Address recovery intervals must be whole seconds between 1 and 86400.",
   "reolink-bridge-API_FIRMWARE_INVALID": "Supply a valid firmware selection and package.",
   "reolink-bridge-API_FIRMWARE_NO_OFFER": "The camera did not offer an online firmware update.",
   "reolink-bridge-API_FIRMWARE_READ_FAILED": "The camera firmware information could not be read.",

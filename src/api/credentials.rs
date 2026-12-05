@@ -23,6 +23,8 @@ use crate::{
 pub struct Target {
     pub camera_id: String,
     pub host: Ipv4Addr,
+    #[serde(skip)]
+    aliases: Vec<Ipv4Addr>,
     #[serde(default = "port")]
     pub port: u16,
     pub initial_password: Option<String>,
@@ -40,20 +42,29 @@ pub(super) fn camera_at(
     cameras: &BTreeMap<String, Target>,
     address: Ipv4Addr,
     port: Option<u16>,
-) -> std::result::Result<(&str, &Target), AddressError> {
+) -> std::result::Result<(&str, Target), AddressError> {
     let mut matches = cameras.iter().filter(|(_, camera)| {
-        camera.host == address && port.is_none_or(|port| port == camera.port)
+        (camera.host == address || camera.aliases.contains(&address))
+            && port.is_none_or(|port| port == camera.port)
     });
     let (name, camera) = matches.next().ok_or(AddressError::Unknown)?;
     if matches.next().is_some() {
         return Err(AddressError::Ambiguous);
     }
-    Ok((name, camera))
+    let mut target = camera.clone();
+    target.host = address;
+    Ok((name, target))
 }
 
 impl Target {
     pub(super) fn from_camera(camera: &Camera, binding: Option<&Identifiers>) -> Option<Self> {
-        let host: Ipv4Addr = camera.host.parse().ok()?;
+        let mut eligible = camera
+            .host
+            .values()
+            .iter()
+            .filter_map(|host| host.parse::<Ipv4Addr>().ok())
+            .filter(|ip| ip.is_private() || ip.is_link_local() || ip.is_loopback());
+        let host = eligible.next()?;
         if camera.username != "admin"
             || camera.channel != 0
             || !(host.is_private() || host.is_link_local() || host.is_loopback())
@@ -63,6 +74,7 @@ impl Target {
         let password = camera.password.clone()?;
         Some(Self {
             host,
+            aliases: eligible.collect(),
             port: camera.baichuan_port?,
             camera_id: camera.identity().to_owned(),
             initial_password: Some(password.clone()),
@@ -84,7 +96,7 @@ impl Target {
         };
         let device = Device {
             read_retries: Default::default(),
-            host: self.host.to_string(),
+            host: self.host.to_string().into(),
             port: self.port,
             channel: 0,
             username: "admin".into(),
@@ -218,13 +230,11 @@ impl EnrollmentRequest {
                 (Some(address), Some(port)) => camera_at(cameras, address, Some(port))
                     .ok()
                     .filter(|(id, _)| *id == name)
-                    .map(|(_, camera)| camera),
-                (None, None) => named.get(name),
+                    .map(|(_, camera)| Cow::Owned(camera)),
+                (None, None) => named.get(name).map(Cow::Borrowed),
                 _ => None,
             };
-            return target
-                .map(Cow::Borrowed)
-                .context("unknown enrollment target");
+            return target.context("unknown enrollment target");
         }
         let host = self.address.context("missing camera address")?;
         let port = self.port.unwrap_or_else(port);
@@ -238,7 +248,7 @@ impl EnrollmentRequest {
             .and_then(crate::identity::HardwareId::uid)
             .context("missing printed Device UID")?;
         match camera_at(cameras, host, Some(port)) {
-            Ok((_, camera)) => return Ok(Cow::Borrowed(camera)),
+            Ok((_, camera)) => return Ok(Cow::Owned(camera)),
             Err(AddressError::Ambiguous) => anyhow::bail!("ambiguous enrollment address"),
             Err(AddressError::Unknown) => (),
         }
@@ -256,6 +266,7 @@ impl EnrollmentRequest {
             "camera identifier already belongs to a different endpoint"
         );
         Ok(Cow::Owned(Target {
+            aliases: Vec::new(),
             camera_id: uid.value,
             host,
             port,
@@ -276,7 +287,7 @@ impl EnrollmentRequest {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Credential {
     pub id: String,
-    pub host: String,
+    pub host: crate::addresses::Addresses,
     pub port: u16,
     pub channel: u8,
     pub username: String,
@@ -297,7 +308,7 @@ impl Credential {
         }
     }
     fn matches(&self, camera: &Camera) -> bool {
-        self.host == camera.host
+        self.host.overlaps(&camera.host)
             && self.port == camera.baichuan_port.unwrap_or(0)
             && self.channel == camera.channel
             && self.username == camera.username
@@ -529,12 +540,12 @@ impl Vault {
                     .find(|target| target.camera_id == device.id)
             {
                 ensure!(
-                    target.host.to_string() == device.host && target.port == device.port,
+                    device.host.contains(&target.host.to_string()) && target.port == device.port,
                     "API vault camera binding differs from enrollment target"
                 );
                 ensure!(
                     !cameras.iter().any(|c| c.id == device.id
-                        || (c.host == device.host
+                        || (c.host.overlaps(&device.host)
                             && c.baichuan_port == Some(device.port)
                             && c.channel == device.channel)),
                     "configured camera ID collides with an enrolled camera"
@@ -613,7 +624,7 @@ impl Vault {
                 .as_deref()
                 .context("missing printed Device UID")?;
             let registered = self.data.devices.values().any(|device| {
-                (device.host == host && device.port == target.port)
+                (device.host.contains(&host) && device.port == target.port)
                     || device
                         .identifiers
                         .uid
@@ -731,7 +742,7 @@ impl Vault {
         };
         let mut old = Credential {
             id: job.camera.clone(),
-            host: job.host.clone(),
+            host: job.host.clone().into(),
             port: job.port,
             channel: 0,
             username: "admin".into(),

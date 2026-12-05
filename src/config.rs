@@ -96,7 +96,8 @@ fn websocket_path() -> String {
 pub struct Camera {
     pub id: String,
     pub stable_id: Option<String>,
-    pub host: String,
+    #[serde(rename = "hosts", alias = "host")]
+    pub host: crate::addresses::Addresses,
     pub username: String,
     pub password: Option<String>,
     password_env: Option<String>,
@@ -402,12 +403,6 @@ pub fn parse(mut document: Value, environment: &impl Fn(&str) -> Option<String>)
                 || camera.baichuan_port.is_some(),
             "a PTZ override requires baichuanPort"
         );
-        let host =
-            url::Host::parse(&camera.host).map_err(|_| anyhow::anyhow!("invalid camera host"))?;
-        ensure!(
-            host.to_string() == camera.host || host.to_string().eq_ignore_ascii_case(&camera.host),
-            "camera host must be a hostname or IP address"
-        );
         match camera.event_transport {
             EventTransport::Auto => ensure!(
                 camera.onvif_port.is_some() || camera.baichuan_port.is_some(),
@@ -458,9 +453,7 @@ pub fn parse(mut document: Value, environment: &impl Fn(&str) -> Option<String>)
                             && url.query().is_none()
                             && url
                                 .host_str()
-                                .and_then(|name| url::Host::parse(name).ok())
-                                .as_ref()
-                                == Some(&host),
+                                .is_some_and(|name| camera.host.contains(name)),
                         "CGI base URL must be a camera HTTP(S) origin without credentials"
                     );
                 }
@@ -469,7 +462,9 @@ pub fn parse(mut document: Value, environment: &impl Fn(&str) -> Option<String>)
         if let Some(url) = &camera.coordinates.rtsp_url {
             ensure!(
                 safe_url(url, &["rtsp"])
-                    && url.host_str().and_then(|name| url::Host::parse(name).ok()) == Some(host),
+                    && url
+                        .host_str()
+                        .is_some_and(|name| camera.host.contains(name)),
                 "RTSP URL must use the configured camera host and omit credentials"
             );
         }

@@ -21,6 +21,10 @@ Edit `./local-only/bridge.json5` with your camera and broker settings. Enable ON
 
 `http` configures a shared listener for the API, WebSocket, camera notifications, and health probes. Enable `http.tls` for HTTPS and WSS with a mounted or locally generated certificate. Use `mqtts://` for MQTT TLS. See the [configuration and payload examples](./docs/README.md).
 
+### Cameras with multiple addresses
+
+Specify each camera's endpoints in priority order with `hosts: ["wired.example.net", "wifi.example.net"]`. Existing `host` values still work. The bridge selects the first reachable address and leaves later addresses idle while it works. On a fallback connection, it periodically checks earlier entries starting with the preceding index. A successful check moves the event and metadata subscriptions to the preferred connection. The default recovery interval is 60 seconds. WUI administrators can change it under Settings → Bridges and override it under Settings → Cameras. The availability snapshot includes the selected address, its zero-based index and the effective interval.
+
 ## Container
 
 Use [the Docker build and publish example](./docs/deployment.md) from this repository's root. Mount the runtime config and any certificates under `/app/local-only`.

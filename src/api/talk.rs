@@ -26,7 +26,7 @@ impl Speakers {
             devices
                 .iter()
                 .map(|(id, d)| {
-                    let key = (d.host.clone(), d.port, d.channel);
+                    let key = (d.host.first().to_owned(), d.port, d.channel);
                     (
                         id.clone(),
                         physical

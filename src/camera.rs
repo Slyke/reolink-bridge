@@ -20,7 +20,10 @@ use crate::{
     reolink::{self, control::Control, ptz, wire::Device},
 };
 
+#[derive(Clone)]
 pub struct CameraTask {
+    pub last_identity: Option<String>,
+    pub recovery: tokio::sync::watch::Receiver<crate::addresses::RecoverySettings>,
     pub config: Camera,
     pub onvif: Option<Onvif>,
     pub baichuan: Option<Device>,
@@ -98,40 +101,201 @@ impl CameraTask {
             movement: Arc::new(SyncMutex::new(CancellationToken::new())),
         };
         let task = async move {
-            if let (Some(activation), Some(device)) = (&enrollment, &self.baichuan) {
-                tokio::select! {
-                    _ = self.stop.cancelled() => return,
-                    _ = activation.cancelled() => (),
-                    _ = async {
-                        if crate::api::factory_setup_pending(device).await {
-                            self.hub.availability(&self.config.id, None, "awaiting_enrollment");
-                            activation.cancelled().await;
-                        }
-                    } => (),
+            let (selected, mut changes) = tokio::sync::watch::channel(None);
+            let monitor = self.monitor_addresses(selected);
+            let work = async {
+                if self.config.host.values().len() > 1 {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return,
+                        _ = changes.wait_for(|selected| selected.is_some()) => (),
+                    }
                 }
-            }
-            let settings_lock = Mutex::new(());
-            let capabilities = SyncMutex::new(ptz::Capabilities::new(
-                if self.baichuan.is_none() || self.config.ptz == PtzMode::Disabled {
-                    "disabled"
-                } else {
-                    "pending"
-                },
-            ));
-            self.hub.section(
-                &self.config.id,
-                "capabilities",
-                "ptz",
-                capabilities.lock().unwrap().snapshot(),
-            );
-            tokio::join!(
-                self.events(),
-                self.discovery(&settings_lock, &capabilities),
-                self.controls(rx, stop_rx, &settings_lock, &capabilities),
-                self.metadata()
-            );
+                if let (Some(activation), Some(device)) = (&enrollment, &self.baichuan) {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return,
+                        _ = activation.cancelled() => (),
+                        _ = async {
+                            if crate::api::factory_setup_pending(device).await {
+                                self.hub.availability(&self.config.id, None, "awaiting_enrollment");
+                                activation.cancelled().await;
+                            }
+                        } => (),
+                    }
+                }
+                let settings_lock = Mutex::new(());
+                let capabilities = SyncMutex::new(ptz::Capabilities::new(
+                    if self.baichuan.is_none() || self.config.ptz == PtzMode::Disabled {
+                        "disabled"
+                    } else {
+                        "pending"
+                    },
+                ));
+                self.hub.section(
+                    &self.config.id,
+                    "capabilities",
+                    "ptz",
+                    capabilities.lock().unwrap().snapshot(),
+                );
+                tokio::join!(
+                    self.network_workers(changes, &settings_lock, &capabilities),
+                    self.controls(rx, stop_rx, &settings_lock, &capabilities),
+                );
+            };
+            tokio::join!(monitor, work);
         };
         (controller, task)
+    }
+
+    async fn monitor_addresses(&self, selected: tokio::sync::watch::Sender<Option<usize>>) {
+        let hosts = &self.config.host;
+        let count = hosts.values().len();
+        if count == 1 {
+            return;
+        }
+        let id = &self.config.id;
+        let port = match self.config.event_transport {
+            EventTransport::OnvifPull | EventTransport::OnvifPush => self.config.onvif_port,
+            _ => self.config.baichuan_port.or(self.config.onvif_port),
+        }
+        .expect("validated camera transport");
+        let mut settings = self.recovery.clone();
+        let mut identity = self.last_identity.clone();
+        let mut active = None;
+        let mut interval = settings.borrow().default_seconds;
+        let mut next_recovery = Instant::now();
+        let mut last_report = None;
+        loop {
+            if let Some(observed) = self.hub.identity(id) {
+                identity = Some(observed.value);
+            }
+            let seconds = settings.borrow_and_update().seconds(identity.as_deref());
+            if seconds != interval {
+                interval = seconds;
+                next_recovery = Instant::now() + Duration::from_secs(u64::from(seconds));
+            }
+            let recover = active.is_some_and(|i| i > 0) && Instant::now() >= next_recovery;
+            let next = tokio::select! {
+                _ = self.stop.cancelled() => return,
+                result = crate::addresses::choose(count, active, recover, |i| self.reachable(i,port,active,identity.as_deref())) => result,
+            };
+            let changed = next != active;
+            if changed {
+                if active.is_some() {
+                    // Drop the binding before any new request can use a different endpoint.
+                    self.hub.identify(id, None);
+                }
+                if let Some(i) = next {
+                    hosts.select(i);
+                }
+                if let Some(i) = next {
+                    let fallback = i > 0;
+                    self.hub.diagnostics.log("camera::addresses",
+                        if fallback {"CAMERA_ADDRESS_FALLBACK"} else {"CAMERA_ADDRESS_SELECTED"},
+                        if fallback {"warn"} else {"info"},None,
+                        json!({"cameraId":id,"address":hosts.values()[i],"index":i,"previousIndex":active,"recoverySeconds":seconds}));
+                }
+                selected.send_replace(next);
+                active = next;
+            }
+            if changed || recover {
+                next_recovery = Instant::now() + Duration::from_secs(u64::from(seconds));
+            }
+            if last_report != Some((active, seconds)) {
+                self.hub.address_route(id,json!({"index":active,"address":active.map(|i|&hosts.values()[i]),"count":count,"recoverySeconds":seconds}));
+                if active.is_none() {
+                    self.hub.availability(id, None, "addresses_unreachable");
+                }
+                last_report = Some((active, seconds));
+            }
+            let mut wake = Instant::now() + Duration::from_secs(3);
+            if active.is_some_and(|i| i > 0) {
+                wake = wake.min(next_recovery);
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = settings.changed() => (),
+                _ = tokio::time::sleep_until(wake) => (),
+            }
+        }
+    }
+
+    async fn reachable(
+        &self,
+        index: usize,
+        port: u16,
+        active: Option<usize>,
+        identity: Option<&str>,
+    ) -> bool {
+        let hosts = &self.config.host;
+        let mut available = hosts.reachable(index, port).await;
+        if !available
+            && self.config.event_transport == EventTransport::Auto
+            && let Some(secondary) = self.config.onvif_port.filter(|p| *p != port)
+        {
+            available = hosts.reachable(index, secondary).await;
+        }
+        if !available || Some(index) == active {
+            return available;
+        }
+        let Some(expected) = identity else {
+            return true;
+        };
+        let address = &hosts.values()[index];
+        let onvif = self.onvif.as_ref().map(|client| client.at(address));
+        let device = self.baichuan.clone().map(|mut device| {
+            device.host = address.as_str().into();
+            device
+        });
+        let identity = crate::identity::read(onvif.as_ref(), device.as_ref(), self.config.channel);
+        matches!(tokio::time::timeout(Duration::from_secs(10),identity).await,
+            Ok(Ok(Some(hardware))) if hardware.value == expected || hardware.serial_alias.as_deref() == Some(expected))
+    }
+
+    async fn network_workers(
+        &self,
+        mut changes: tokio::sync::watch::Receiver<Option<usize>>,
+        lock: &Mutex<()>,
+        caps: &SyncMutex<ptz::Capabilities>,
+    ) {
+        if self.config.host.values().len() == 1 {
+            tokio::join!(self.events(), self.discovery(lock, caps), self.metadata());
+            return;
+        }
+        while !self.stop.is_cancelled() {
+            let selection = *changes.borrow_and_update();
+            if let Some(index) = selection {
+                let address = &self.config.host.values()[index];
+                let mut worker = self.clone();
+                worker.onvif = self.onvif.as_ref().map(|client| client.at(address));
+                if let Some(device) = &mut worker.baichuan {
+                    device.host = address.as_str().into();
+                }
+                if let Some(webhook) = &mut worker.cgi_webhook {
+                    webhook.hosts = address.as_str().into();
+                }
+                worker.stop = self.stop.child_token();
+                let network = async {
+                    tokio::join!(
+                        worker.events(),
+                        worker.discovery(lock, caps),
+                        worker.metadata()
+                    );
+                };
+                tokio::pin!(network);
+                tokio::select! {
+                    _ = &mut network => return,
+                    _ = self.stop.cancelled() => (),
+                    _ = changes.changed() => (),
+                }
+                worker.stop.cancel();
+                network.await;
+            } else {
+                tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    _ = changes.changed() => (),
+                }
+            }
+        }
     }
 
     async fn events(&self) {

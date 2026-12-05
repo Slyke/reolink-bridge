@@ -10,7 +10,9 @@ use crate::{
     xml,
 };
 
+#[derive(Clone)]
 pub struct Webhook {
+    pub hosts: crate::addresses::Addresses,
     pub client: reqwest::Client,
     pub base: Url,
     pub consumer: Url,
@@ -97,7 +99,11 @@ impl Webhook {
     }
 
     async fn call(&self, cmd: &'static str, token: Option<&str>, param: Value) -> Result<Value> {
-        let mut url = self.base.join("/cgi-bin/api.cgi").expect("valid CGI URL");
+        let mut url = self
+            .hosts
+            .retarget(self.base.clone())
+            .join("/cgi-bin/api.cgi")
+            .expect("valid CGI URL");
         url.query_pairs_mut().append_pair("cmd", cmd);
         if let Some(token) = token {
             url.query_pairs_mut().append_pair("token", token);
@@ -249,6 +255,7 @@ mod tests {
         let consumer = Url::parse("http://bridge.local/ingest/reolink/lab/fixture").unwrap();
         let webhook = Webhook {
             client: reqwest::Client::new(),
+            hosts: base.host_str().unwrap().into(),
             base,
             consumer,
             username: "admin".into(),

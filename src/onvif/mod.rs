@@ -31,6 +31,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Onvif {
     client: Client,
+    hosts: crate::addresses::Addresses,
     device: Url,
     username: String,
     password: String,
@@ -65,19 +66,28 @@ struct Profile {
 impl Onvif {
     pub fn new(
         client: Client,
-        host: &str,
+        host: impl Into<crate::addresses::Addresses>,
         port: u16,
         username: String,
         password: String,
     ) -> Result<Self> {
+        let host = host.into();
         let device = Url::parse(&format!("http://{host}:{port}/onvif/device_service"))
             .map_err(|_| anyhow!("invalid ONVIF endpoint"))?;
         Ok(Self {
             client,
+            hosts: host,
             device,
             username,
             password,
         })
+    }
+
+    pub fn at(&self, host: &str) -> Self {
+        let mut pinned = self.clone();
+        pinned.hosts = host.into();
+        pinned.device = pinned.hosts.retarget(pinned.device);
+        pinned
     }
 
     async fn call(&self, url: &Url, action: impl AsRef<str>, body: &str) -> Result<String> {
@@ -93,6 +103,7 @@ impl Onvif {
         references: &str,
         timeout: Duration,
     ) -> Result<String> {
+        let url = self.hosts.retarget(url.clone());
         let nonce = Uuid::new_v4();
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut hash = Sha1::new();
@@ -236,7 +247,7 @@ impl Onvif {
             )
             .await
             .ok()?;
-        let info = device_info(&info, &self.device)?;
+        let info = device_info(&info, &self.hosts.retarget(self.device.clone()))?;
         HardwareId::serial(info["serial_number"].as_str()?)
     }
 
@@ -319,7 +330,9 @@ impl Onvif {
             }
         }
         Discovery {
-            info: info.ok().and_then(|body| device_info(&body, &self.device)),
+            info: info
+                .ok()
+                .and_then(|body| device_info(&body, &self.hosts.retarget(self.device.clone()))),
             capabilities: json!({
                 "device": services.capabilities,
                 "events": event_caps.ok().and_then(|body| response_node(&body, "Capabilities")),
@@ -334,7 +347,7 @@ impl Onvif {
     pub async fn metadata_stream(&self, configured: Option<Url>) -> Result<MetadataStream> {
         if let Some(url) = configured {
             return Ok(MetadataStream {
-                url,
+                url: self.hosts.retarget(url),
                 reference_frame: "configured ONVIF RTSP stream".into(),
                 dimensions: None,
             });
@@ -390,7 +403,7 @@ impl Onvif {
             .and_then(|uri| camera_url(&self.device, uri, &["rtsp"]))
             .ok_or_else(|| anyhow!("camera did not return a usable RTSP URI"))?;
         Ok(MetadataStream {
-            url,
+            url: self.hosts.retarget(url),
             reference_frame: format!("ONVIF profile {}", profile.token),
             dimensions: profile.dimensions,
         })

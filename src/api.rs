@@ -99,6 +99,7 @@ impl Config {
 }
 
 pub struct Api {
+    pub address_recovery: watch::Sender<crate::addresses::RecoverySettings>,
     pub read_retries: crate::reolink::retry::ReadRetries,
     pub config: Config,
     http_token: String,
@@ -107,7 +108,7 @@ pub struct Api {
     enrollment_gates: BTreeMap<String, CancellationToken>,
     pub registered: BTreeSet<String>,
     identities: BTreeMap<String, String>,
-    inactive_identities: BTreeMap<String, crate::identity::HardwareId>,
+    known_identities: BTreeMap<String, crate::identity::HardwareId>,
     active: BTreeSet<String>,
     devices: BTreeMap<String, Device>,
     onvif: BTreeMap<String, crate::onvif::Onvif>,
@@ -154,7 +155,7 @@ impl Api {
             for camera in cameras.iter().filter(|cam| {
                 cam.channel == 0
                     && cam.baichuan_port == Some(target.port)
-                    && cam.host.parse::<Ipv4Addr>().ok() == Some(target.host)
+                    && cam.host.contains(&target.host.to_string())
             }) {
                 ensure!(
                     camera.username == "admin" && camera.identity() == target.camera_id,
@@ -247,8 +248,8 @@ impl Api {
             "camera requires cameras[].password or a matching verified vault credential"
         );
         let active: BTreeSet<_> = cameras.iter().map(|cam| cam.id.clone()).collect();
-        let inactive_identities = registered
-            .difference(&active)
+        let known_identities = registered
+            .iter()
             .filter_map(|id| {
                 let credential = vault.as_ref()?.credential(&identities[id])?;
                 Some((id.clone(), credential.identifiers.hardware()?))
@@ -324,6 +325,7 @@ impl Api {
             recordings::Recordings::new(&config.recordings, devices.keys().cloned())?;
         recordings.thumbnail_store = store;
         Ok(Self {
+            address_recovery: watch::channel(Default::default()).0,
             read_retries,
             recordings,
             photos: photos::Gallery::default(),
@@ -334,7 +336,7 @@ impl Api {
             enrollment_gates,
             registered,
             identities,
-            inactive_identities,
+            known_identities,
             active,
             speakers: talk::Speakers::new(&devices),
             network_writes: devices
@@ -388,11 +390,16 @@ impl Api {
         self.hardware(id).map(|v| v.value)
     }
 
+    pub fn known_identity(&self, id: &str) -> Option<crate::identity::HardwareId> {
+        self.known_identities.get(id).cloned()
+    }
+
     fn hardware(&self, id: &str) -> Option<crate::identity::HardwareId> {
-        self.hub
-            .as_ref()?
-            .identity(id)
-            .or_else(|| self.inactive_identities.get(id).cloned())
+        self.hub.as_ref()?.identity(id).or_else(|| {
+            (!self.active.contains(id))
+                .then(|| self.known_identity(id))
+                .flatten()
+        })
     }
 
     fn recording_scope(&self, camera: &str) -> String {
@@ -449,6 +456,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .layer(DefaultBodyLimit::max(32 * 1024));
     Router::new()
         .route("/api/contract", get(contract))
+        .route(
+            "/api/settings/address-recovery",
+            axum::routing::put(set_address_recovery),
+        )
         .route(
             "/api/settings/camera-read-retries",
             axum::routing::put(set_read_retries),
@@ -644,6 +655,40 @@ struct RetrySetting {
     retries: u8,
 }
 
+async fn set_address_recovery(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Extension(correlation): Extension<CorrelationId>,
+    body: Result<Json<crate::addresses::RecoverySettings>, JsonRejection>,
+) -> Response {
+    if !api.authenticated(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "API_SCOPE_DENIED", &correlation);
+    }
+    let Ok(Json(settings)) = body else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "API_ADDRESS_RECOVERY_INVALID",
+            &correlation,
+        );
+    };
+    if !settings.valid() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "API_ADDRESS_RECOVERY_INVALID",
+            &correlation,
+        );
+    }
+    api.address_recovery.send_if_modified(|current| {
+        if *current == settings {
+            false
+        } else {
+            *current = settings.clone();
+            true
+        }
+    });
+    Json(settings).into_response()
+}
+
 async fn set_read_retries(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
@@ -690,7 +735,7 @@ async fn contract(
     } else {
         Vec::new()
     };
-    Json(json!({"version":1,"cameraReadRetries":api.read_retries.get(),"terminate":true,"terminationOptions":true,"eventStream":true,"media":!profiles.is_empty(),"mediaCameras":profiles,
+    Json(json!({"version":1,"addressRecovery":api.address_recovery.borrow().clone(),"cameraReadRetries":api.read_retries.get(),"terminate":true,"terminationOptions":true,"eventStream":true,"media":!profiles.is_empty(),"mediaCameras":profiles,
        "talk":true,"detectionZones":true,"privacyMaskEditing":true,"ftpDestination":true,"deviceOptions":true,"displayCameras":api.devices.keys().collect::<Vec<_>>(),
        "encodingCameras":api.devices.keys().collect::<Vec<_>>(),
        "firmwareCameras":api.devices.keys().collect::<Vec<_>>(),"clockCameras":api.devices.keys().collect::<Vec<_>>(),"rtspSettings":true,"networkCameras":api.devices.keys().chain(api.onvif.keys()).collect::<BTreeSet<_>>(),
@@ -719,6 +764,12 @@ async fn inventory(
         let hardware = api.hardware(id);
         let mut entry = json!({"id":id,"stableId":hardware.as_ref().map(|v| &v.value),"identitySource":hardware.as_ref().map(|v| v.source),
             "previousId":api.identities[id],"active":api.active.contains(id)});
+        if hardware.is_none() && let Some(known) = api.known_identity(id) {
+            entry["lastKnownStableId"] = json!(known.value);
+        }
+        if hardware.is_none() && let Some(snapshot) = api.hub().snapshot(id, "availability") {
+            entry["online"] = snapshot.payload["online"].clone();
+        }
         if let Some(serial) = hardware.and_then(|id| if id.source == "serial" { Some(id.value) } else { id.serial_alias }) {
             entry["hardwareSerial"] = json!(serial);
         }
@@ -1276,13 +1327,18 @@ async fn rotate(
             enrolled: false,
         })
     });
-    let Some(old) = old else {
+    let Some(mut old) = old else {
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "API_ROTATION_UNSUPPORTED",
             &correlation,
         );
     };
+    if let Some(running) = api.devices.get(&id)
+        && old.host.overlaps(&running.host)
+    {
+        old.host = running.host.clone();
+    }
     if !matches!(
         timeout(
             Duration::from_secs(53),

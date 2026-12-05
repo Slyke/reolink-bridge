@@ -256,7 +256,7 @@ async fn rtsp_relay(
     // Credentials are held by the private RTSP client, never in FFmpeg arguments or environment.
     let url = Url::parse(&format!(
         "rtsp://{}:{}/Preview_{:02}_{stream}",
-        device.host,
+        device.host.current(),
         profile.port,
         device.channel + 1
     ))?;

@@ -74,6 +74,7 @@ struct CameraState {
     claim: Option<crate::identity::HardwareId>,
     identity: Option<crate::identity::HardwareId>,
     snapshots: BTreeMap<String, Arc<Snapshot>>,
+    address_route: Option<Value>,
     online: bool,
     mqtt_ready: bool,
     observed: BTreeMap<String, String>,
@@ -262,6 +263,17 @@ impl Hub {
         self.cameras.lock().unwrap().get_mut(id).unwrap().mqtt_ready = ready;
     }
 
+    pub fn address_route(&self, id: &str, route: Value) {
+        let mut all = self.cameras.lock().unwrap();
+        let camera = all.get_mut(id).unwrap();
+        camera.address_route = Some(route.clone());
+        if let Some(snapshot) = camera.snapshots.get("availability") {
+            let mut payload = snapshot.payload.clone();
+            payload["addressRoute"] = route;
+            self.store(camera, id, "availability", payload);
+        }
+    }
+
     pub fn availability(&self, id: &str, transport: Option<&str>, reason: &str) {
         let mut all = self.cameras.lock().unwrap();
         let camera = all.get_mut(id).unwrap();
@@ -272,7 +284,7 @@ impl Hub {
             "availability",
             json!({
                 "camera_id": id, "online": camera.online, "transport": transport,
-                "reason": reason, "updated_at": chrono::Utc::now(),
+                "reason": reason, "addressRoute":camera.address_route, "updated_at": chrono::Utc::now(),
             }),
         );
     }
