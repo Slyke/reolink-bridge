@@ -212,7 +212,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
         "mqtt":{"url":format!("mqtt://{mqtt}"),"baseTopic":"site/cameras"},
         "http":{"listen":address.to_string(),"advertiseBaseUrl":format!("http://{address}")},
         "websocket":{"path":"/ws","token":"${FIXTURE_WS}"},
-        "cameras":[{"id":"lab","host":"127.0.0.1","username":"admin","password":"${FIXTURE_PASSWORD}",
+        "cameras":[{"id":"lab","displayName":"Test Camera","host":"127.0.0.1","username":"admin","password":"${FIXTURE_PASSWORD}",
             "onvifPort":fixture.addr.port(),"baichuanPort":baichuan_port,
             "eventTransport":"onvif_push","nativeWebhook":{"token":"${FIXTURE_NATIVE}"}},
             {"id":"fixed","host":"127.0.0.1","username":"admin","password":"${FIXTURE_PASSWORD}",
@@ -287,7 +287,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
     };
     assert_eq!(
         inventory["cameras"],
-        json!([{"id":"fixed","stableId":"FIXTURE-CHANNEL-1","identitySource":"serial","hardwareSerial":"FIXTURE-CHANNEL-1","previousId":"fixed","active":true},{"id":"lab","stableId":"952700FIXTURE0001","identitySource":"uid","hardwareSerial":"FIXTURE-SERIAL","previousId":"lab","active":true}])
+        json!([{"id":"fixed","stableId":"FIXTURE-CHANNEL-1","identitySource":"serial","hardwareSerial":"FIXTURE-CHANNEL-1","previousId":"fixed","active":true},{"id":"lab","displayName":"Test Camera","stableId":"952700FIXTURE0001","identitySource":"uid","hardwareSerial":"FIXTURE-SERIAL","previousId":"lab","active":true}])
     );
     let (status, live) = probe(&http, address, "/livez").await;
     assert_eq!(status, StatusCode::OK);
@@ -683,6 +683,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
     let (_, offline) = mqtt_client(mqtt, "offline").await;
     let (_, state) = next_mqtt(&mut { offline }, "site/cameras/lab/availability").await;
     assert_eq!(state["online"], false);
+    assert_eq!(state["displayName"], "Test Camera");
     broker.kill().await.unwrap();
 }
 

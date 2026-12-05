@@ -70,7 +70,13 @@ pub struct CameraCommands {
     pub snapshot_max_payload_bytes: usize,
 }
 
-pub fn options(config: &Mqtt, camera: &str, base: &str, transport: Transport) -> MqttOptions {
+pub fn options(
+    config: &Mqtt,
+    camera: &str,
+    base: &str,
+    transport: Transport,
+    hub: &Hub,
+) -> MqttOptions {
     let tls = config.url.scheme() == "mqtts";
     let host = config.url.host_str().unwrap().trim_matches(['[', ']']);
     let port = config.url.port().unwrap_or(if tls { 8883 } else { 1883 });
@@ -83,7 +89,8 @@ pub fn options(config: &Mqtt, camera: &str, base: &str, transport: Transport) ->
     if let (Some(user), Some(password)) = (&config.username, &config.password) {
         options.set_credentials(user, password);
     }
-    let will = json!({"camera_id":camera,"online":false,"reason":"bridge_disconnected"});
+    let mut will = json!({"camera_id":camera,"online":false,"reason":"bridge_disconnected"});
+    hub.add_display_name(camera, &mut will);
     options.set_last_will(LastWill::new(
         format!("{base}/availability"),
         will.to_string(),

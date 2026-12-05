@@ -21,6 +21,7 @@
   },
   cameras: [{
     id: "front-door",
+    displayName: "Front Door",
     // Wired first, optional Wi-Fi second. A scalar host is also accepted.
     hosts: ["camera.example.net", "camera-wifi.example.net"],
     onvifPort: 8000,

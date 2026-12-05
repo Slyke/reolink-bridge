@@ -95,6 +95,7 @@ fn websocket_path() -> String {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Camera {
     pub id: String,
+    pub display_name: Option<String>,
     pub stable_id: Option<String>,
     #[serde(rename = "hosts", alias = "host")]
     pub host: crate::addresses::Addresses,
@@ -365,6 +366,15 @@ pub fn parse(mut document: Value, environment: &impl Fn(&str) -> Option<String>)
         ensure!(
             valid_id(&camera.id) && ids.insert(camera.id.clone()),
             "invalid or duplicate camera ID"
+        );
+        ensure!(
+            camera
+                .display_name
+                .as_deref()
+                .is_none_or(|name| !name.trim().is_empty()
+                    && name.chars().count() <= 100
+                    && !name.chars().any(char::is_control)),
+            "invalid camera displayName"
         );
         ensure!(
             valid_id(camera.identity()) && identities.insert(camera.identity().to_owned()),

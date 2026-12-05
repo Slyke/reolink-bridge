@@ -764,6 +764,7 @@ async fn inventory(
         let hardware = api.hardware(id);
         let mut entry = json!({"id":id,"stableId":hardware.as_ref().map(|v| &v.value),"identitySource":hardware.as_ref().map(|v| v.source),
             "previousId":api.identities[id],"active":api.active.contains(id)});
+        api.hub().add_display_name(id, &mut entry);
         if hardware.is_none() && let Some(known) = api.known_identity(id) {
             entry["lastKnownStableId"] = json!(known.value);
         }

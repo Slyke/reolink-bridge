@@ -102,6 +102,8 @@ Recording preview responses include `X-Preview-Offset-Ms`, the start of the wind
 
 ### Camera IDs and ConfigMap handoff
 
+Set `cameras[].id` to the verified Device UID to use it as the public route. The optional `displayName` is a human-readable label, for example `{"id":"CAMERAUID1234","displayName":"Living Room"}`. Inventory entries, retained MQTT camera information and state, and live event payloads include the configured `displayName` even when the device name differs. A configured name is available before the camera connects. Names may be shared across cameras.
+
 The public `cameras[].id` names HTTP paths, event filters, MQTT topics and preview/media profiles. Discovery uses the full Device UID from Baichuan on standalone Reolink cameras. It accepts a channel-specific identifier on recorders or a usable hardware serial on serial-only devices. Interface addresses and decimal Baichuan firmware numbers are excluded. To rename `lumus` to `garage`, change its public ID and carry its keys in `api.previews.cameras`, `api.media`, `api.rotationIds`, callback filters and broker subscriptions to the new name.
 
 After provisioning, a static entry with the same host, Baichuan port, channel and username can reuse its verified vault credential. Remove the provisioning target when handing the camera over to the ConfigMap. The optional legacy `stableId` remains readable as a vault and migration hint. Old MQTT topics can be cleared through the broker.

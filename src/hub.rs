@@ -82,6 +82,7 @@ struct CameraState {
 }
 
 pub struct Hub {
+    display_names: BTreeMap<String, String>,
     cameras: Mutex<BTreeMap<String, CameraState>>,
     updates: broadcast::Sender<Update>,
     pub identity_changes: tokio::sync::watch::Sender<()>,
@@ -93,12 +94,14 @@ pub struct Hub {
 impl Hub {
     pub fn new(
         camera_ids: BTreeSet<String>,
+        display_names: BTreeMap<String, String>,
         callbacks: Arc<Callbacks>,
         secrets: Vec<String>,
         diagnostics: Diagnostics,
     ) -> Arc<Self> {
         let (updates, _) = broadcast::channel(256);
-        Arc::new(Self {
+        let hub = Arc::new(Self {
+            display_names,
             cameras: Mutex::new(
                 camera_ids
                     .into_iter()
@@ -110,7 +113,19 @@ impl Hub {
             callbacks,
             diagnostics,
             secrets,
-        })
+        });
+        for (id, camera) in hub.cameras.lock().unwrap().iter_mut() {
+            if hub.display_names.contains_key(id) {
+                hub.store(camera, id, "info", json!({"camera_id":id}));
+            }
+        }
+        hub
+    }
+
+    pub fn add_display_name(&self, id: &str, payload: &mut Value) {
+        if let Some(name) = self.display_names.get(id) {
+            payload["displayName"] = json!(name);
+        }
     }
 
     pub fn identified(&self, id: &str) -> bool {
@@ -239,6 +254,7 @@ impl Hub {
     }
 
     fn store(&self, camera: &mut CameraState, id: &str, topic: &str, mut payload: Value) {
+        self.add_display_name(id, &mut payload);
         xml::redact(&mut payload, &self.secrets);
         payload["stable_id"] = json!(camera.identity.as_ref().map(|v| &v.value));
         payload["identity_source"] = json!(camera.identity.as_ref().map(|v| v.source));
@@ -309,6 +325,7 @@ impl Hub {
         } = message;
         let id = &event.camera_id;
         let mut payload = serde_json::to_value(&event).expect("serialize event");
+        self.add_display_name(id, &mut payload);
         xml::redact(&mut payload, &self.secrets);
         let vendor_topic = payload["vendor_topic"].as_str().unwrap_or("").to_owned();
         if event.kind.starts_with("vendor_")
@@ -694,7 +711,11 @@ mod tests {
             CancellationToken::new(),
             diagnostics.clone(),
         );
-        let hub = Hub::new(ids, callbacks, vec![], diagnostics);
+        let labels = BTreeMap::from([("indoor".to_owned(), "Living Room".to_owned())]);
+        let hub = Hub::new(ids, labels, callbacks, vec![], diagnostics);
+        let offline_info = hub.snapshot("indoor", "info").unwrap();
+        assert_eq!(offline_info.payload["displayName"], "Living Room");
+        assert!(offline_info.payload["stable_id"].is_null());
         hub.identify("indoor", HardwareId::serial("OLD-SERIAL"));
         hub.availability("indoor", Some("baichuan"), "subscribed");
         let first = hub.snapshot("indoor", "availability").unwrap();
@@ -706,6 +727,7 @@ mod tests {
         assert_eq!(live.payload["transport"], "baichuan");
         assert_eq!(live.payload["updated_at"], first.payload["updated_at"]);
         assert_eq!(live.payload["stable_id"], "NEW-SERIAL");
+        assert_eq!(live.payload["displayName"], "Living Room");
         assert!(hub.snapshot("indoor", "state/settings").is_none());
 
         hub.availability("indoor", None, "event_transport_unavailable");

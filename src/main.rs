@@ -149,6 +149,16 @@ async fn run(
         .token
         .as_ref()
         .context("missing validated HTTP bearer token")?;
+    let display_names = config
+        .cameras
+        .iter()
+        .filter_map(|camera| {
+            camera
+                .display_name
+                .as_ref()
+                .map(|name| (camera.id.clone(), name.clone()))
+        })
+        .collect();
     let snapshot_slot = Arc::new(Semaphore::new(1));
     let api = api::Api::prepare(
         config.api.take().unwrap_or_default(),
@@ -294,7 +304,13 @@ async fn run(
         stop.clone(),
         diagnostics.clone(),
     );
-    let hub = hub::Hub::new(camera_ids, callbacks, secrets, diagnostics.clone());
+    let hub = hub::Hub::new(
+        camera_ids,
+        display_names,
+        callbacks,
+        secrets,
+        diagnostics.clone(),
+    );
     let mut controls = BTreeMap::new();
     let mut workers = JoinSet::new();
     for (camera, onvif, baichuan, webhook, cgi_webhook) in devices {
@@ -328,7 +344,7 @@ async fn run(
                 snapshot_max_payload_bytes: config.mqtt.snapshot_max_payload_bytes,
             }
         });
-        let options = mqtt::options(&config.mqtt, &id, &base, mqtt_transport.clone());
+        let options = mqtt::options(&config.mqtt, &id, &base, mqtt_transport.clone(), &hub);
         workers.spawn(mqtt::run(
             options,
             base,
