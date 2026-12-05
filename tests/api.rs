@@ -451,6 +451,139 @@ async fn background_previews_are_authenticated_and_wait_for_each_image() -> Resu
 }
 
 #[tokio::test]
+#[ignore = "uses a local RFC1918 interface for the simulated unlisted camera"]
+async fn set_first_password_before_listing_camera() -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+    let host: Ipv4Addr = if let Ok(address) = std::env::var("BRIDGE_TEST_LAN_IP") {
+        address.parse()?
+    } else {
+        // Ask the kernel for the local interface address. UDP connect sends no packet.
+        let route = UdpSocket::bind("0.0.0.0:0")?;
+        route.connect("192.0.2.1:9")?;
+        let IpAddr::V4(ip) = route.local_addr()?.ip() else {
+            unreachable!()
+        };
+        ip
+    };
+    ensure!(
+        host.is_private(),
+        "set BRIDGE_TEST_LAN_IP to a local private IPv4 address"
+    );
+    let camera = Arc::new(baichuan::Camera {
+        password: Some(String::new()).into(),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind((host, 0)).await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(camera.clone().serve(listener));
+    let directory = tempfile::tempdir()?;
+    let vault = directory.path().join("vault");
+    std::fs::create_dir(&vault)?;
+    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o700))?;
+    let http = free_port()?;
+    let origin = format!("http://127.0.0.1:{http}");
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let path = directory.path().join("bridge.json5");
+    let mut config = json!({"http":{"listen":format!("127.0.0.1:{http}"),"token":PRIMARY},
+        "mqtt":{"url":"mqtt://127.0.0.1:1","baseTopic":"test"},"api":{"storageDirectory":vault},"cameras":[]});
+    std::fs::write(&path, config.to_string())?;
+    let mut bridge = start(&path, &client, &origin).await?;
+    let enroll = format!("{origin}/api/enrollments");
+    let inventory = format!("{origin}/api/inventory");
+    assert_eq!(
+        response(
+            &client,
+            &format!("{origin}/api/enrollment-targets"),
+            PRIMARY,
+            None
+        )
+        .await
+        .1["firstPasswordByAddress"],
+        true
+    );
+    let password = "Chosen!CameraPass";
+    let id = Uuid::new_v4();
+    let intent = json!({"id":id,"method":"initialize","confirmation":true,"uid":UID,
+        "address":host,"port":port,"initialPassword":password});
+    assert_eq!(
+        response(&client, &enroll, "wrong", Some(intent.clone()))
+            .await
+            .0,
+        401
+    );
+    for (key, invalid) in [
+        ("address", json!("203.0.113.10")),
+        ("address", json!("127.0.0.1")),
+        ("confirmation", json!(false)),
+        ("uid", Value::Null),
+        ("initialPassword", json!("short")),
+        ("port", json!(0)),
+    ] {
+        let mut bad = intent.clone();
+        bad[key] = invalid;
+        assert_eq!(response(&client, &enroll, PRIMARY, Some(bad)).await.0, 422);
+    }
+    let mut mismatch = intent.clone();
+    mismatch["id"] = json!(Uuid::new_v4());
+    mismatch["uid"] = json!("WRONGIDENTITY001");
+    assert_eq!(
+        response(&client, &enroll, PRIMARY, Some(mismatch)).await.1["status"],
+        "identity-mismatch"
+    );
+    assert_eq!(camera.credential_writes.load(Ordering::SeqCst), 0);
+    for _ in 0..2 {
+        let (code, result) = response(&client, &enroll, PRIMARY, Some(intent.clone())).await;
+        assert_eq!(code, 200, "{result}");
+        assert_eq!(result["status"], "verified");
+        assert!(result["camera_id"].is_null());
+        assert!(!result.to_string().contains(password));
+    }
+    let mut changed = intent.clone();
+    changed["initialPassword"] = json!("Different!CameraPass");
+    assert_eq!(
+        response(&client, &enroll, PRIMARY, Some(changed)).await.0,
+        422
+    );
+    assert_eq!(camera.credential_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(camera.password.lock().unwrap().as_deref(), Some(password));
+    assert_eq!(discovered(&client, &inventory).await, json!([]));
+    bridge.kill().await?;
+    let mut bridge = start(&path, &client, &origin).await?;
+    assert_eq!(discovered(&client, &inventory).await, json!([]));
+    assert_eq!(
+        response(
+            &client,
+            &format!("{enroll}/{id}/resume"),
+            PRIMARY,
+            Some(json!({}))
+        )
+        .await
+        .1["status"],
+        "verified"
+    );
+    bridge.kill().await?;
+    config["cameras"] =
+        json!([{"id":"porch","host":host,"baichuanPort":port,"username":"admin","onvifPort":null}]);
+    std::fs::write(&path, config.to_string())?;
+    let mut bridge = start(&path, &client, &origin).await?;
+    let cameras = discovered(&client, &inventory).await;
+    assert_eq!(cameras[0]["id"], "porch");
+    assert_eq!(cameras[0]["stableId"], UID);
+    assert_eq!(
+        response(&client, &format!("{enroll}/{id}"), PRIMARY, None)
+            .await
+            .1["status"],
+        "active"
+    );
+    assert_eq!(camera.credential_writes.load(Ordering::SeqCst), 1);
+    bridge.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let vault = directory.path().join("vault");

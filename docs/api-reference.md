@@ -1525,7 +1525,7 @@ Enrollment and credential rotation use `api.storageDirectory`. An enrollment ope
 
 #### `GET /api/enrollment-targets`
 
-Lists named targets and whether configured cameras can be identified by address.
+Lists named targets and available address-based setup methods.
 
 ```http
 GET /api/enrollment-targets HTTP/1.1
@@ -1535,6 +1535,7 @@ Content-Type: application/json
 
 {
   "addressLookup": true,
+  "firstPasswordByAddress": true,
   "enableRtsp": true,
   "targets": ["staging"],
   "correlation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -1563,6 +1564,8 @@ Content-Type: application/json
 ```
 
 #### `POST /api/enrollments`
+
+When `firstPasswordByAddress` is enabled, send `id`, `method: "initialize"`, `confirmation: true`, the printed `uid`, a private IPv4 `address` and the chosen `initialPassword` in the authenticated JSON body. Omit `target`. The optional `port` defaults to 9000. A verified unlisted camera stays outside inventory until listed in the manifest.
 
 `enableRtsp` is optional when advertised. Use `status` for enrollment progress. `rtsp` independently reports `enabled`, `unsupported`, `failed`, `unverified` or null.
 

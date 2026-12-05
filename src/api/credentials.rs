@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
@@ -192,7 +193,10 @@ pub struct EnrollmentRequest {
     pub id: Uuid,
     pub uid: Option<String>,
     pub serial: Option<String>,
-    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, rename = "initialPassword", skip_serializing)]
+    initial_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,16 +212,57 @@ impl EnrollmentRequest {
         &self,
         named: &'a BTreeMap<String, Target>,
         cameras: &'a BTreeMap<String, Target>,
-    ) -> Result<&'a Target> {
-        match (self.address, self.port) {
-            (Some(address), Some(port)) => camera_at(cameras, address, Some(port))
-                .ok()
-                .filter(|(name, _)| *name == self.target)
-                .map(|(_, camera)| camera),
-            (None, None) => named.get(&self.target),
-            _ => None,
+    ) -> Result<Cow<'a, Target>> {
+        if let Some(name) = &self.target {
+            let target = match (self.address, self.port) {
+                (Some(address), Some(port)) => camera_at(cameras, address, Some(port))
+                    .ok()
+                    .filter(|(id, _)| *id == name)
+                    .map(|(_, camera)| camera),
+                (None, None) => named.get(name),
+                _ => None,
+            };
+            return target
+                .map(Cow::Borrowed)
+                .context("unknown enrollment target");
         }
-        .context("unknown enrollment target")
+        let host = self.address.context("missing camera address")?;
+        let port = self.port.unwrap_or_else(port);
+        ensure!(
+            self.method == EnrollmentMethod::Initialize && host.is_private() && port != 0,
+            "first-time setup requires a private camera address"
+        );
+        let uid = self
+            .uid
+            .as_deref()
+            .and_then(crate::identity::HardwareId::uid)
+            .context("missing printed Device UID")?;
+        match camera_at(cameras, host, Some(port)) {
+            Ok((_, camera)) => return Ok(Cow::Borrowed(camera)),
+            Err(AddressError::Ambiguous) => anyhow::bail!("ambiguous enrollment address"),
+            Err(AddressError::Unknown) => (),
+        }
+        if let Some(target) = named
+            .values()
+            .find(|target| target.host == host && target.port == port)
+        {
+            return Ok(Cow::Borrowed(target));
+        }
+        ensure!(
+            !cameras
+                .values()
+                .chain(named.values())
+                .any(|target| target.camera_id == uid.value),
+            "camera identifier already belongs to a different endpoint"
+        );
+        Ok(Cow::Owned(Target {
+            camera_id: uid.value,
+            host,
+            port,
+            initial_password: None,
+            import_password: None,
+            binding: None,
+        }))
     }
 
     fn identifiers(&self) -> Identifiers {
@@ -268,6 +313,10 @@ impl Credential {
 #[derive(Serialize, Deserialize, Clone)]
 struct Job {
     request: EnrollmentRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_fingerprint: Option<String>,
     #[serde(default)]
     import_requested: bool,
     #[serde(default)]
@@ -509,9 +558,10 @@ impl Vault {
 
     pub fn start(
         &mut self,
-        request: EnrollmentRequest,
+        mut request: EnrollmentRequest,
         targets: &BTreeMap<String, Target>,
         cameras: &BTreeMap<String, Target>,
+        token: &str,
     ) -> Result<()> {
         ensure!(
             request.confirmation
@@ -520,26 +570,64 @@ impl Vault {
                 && (request.method != EnrollmentMethod::Initialize || request.uid.is_some()),
             "invalid enrollment"
         );
+        let first_password = request.initial_password.take();
+        ensure!(
+            if request.target.is_none() {
+                first_password.as_deref().is_some_and(valid_new_password)
+            } else {
+                first_password.is_none()
+            },
+            "invalid first admin password"
+        );
+        let password_fingerprint = first_password.as_ref().map(|password| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use ring::hmac;
+            let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+            let mut tag = hmac::Context::with_key(&key);
+            tag.update(request.id.as_bytes());
+            tag.update(password.as_bytes());
+            STANDARD.encode(tag.sign().as_ref())
+        });
         if let Some(existing) = self.data.jobs.get(&request.id) {
-            ensure!(request == existing.request, "enrollment conflict");
+            ensure!(
+                request == existing.request
+                    && existing.password_fingerprint == password_fingerprint,
+                "enrollment conflict"
+            );
             return Ok(());
         }
         let target = request.resolve(targets, cameras)?;
         if request.method == EnrollmentMethod::Initialize
-            && let Some(password) = &target.initial_password
+            && let Some(password) = first_password.as_ref().or(target.initial_password.as_ref())
         {
             ensure!(valid_new_password(password), "invalid first admin password");
         }
+        let host = target.host.to_string();
         ensure!(
             self.data.jobs.len() < 256 && !self.data.devices.contains_key(&target.camera_id),
             "target already registered"
         );
+        if request.target.is_none() {
+            let uid = request
+                .uid
+                .as_deref()
+                .context("missing printed Device UID")?;
+            let registered = self.data.devices.values().any(|device| {
+                (device.host == host && device.port == target.port)
+                    || device
+                        .identifiers
+                        .uid
+                        .as_ref()
+                        .is_some_and(|known| known.eq_ignore_ascii_case(uid))
+            });
+            ensure!(!registered, "endpoint or camera already registered");
+        }
         let mut data = self.data.clone();
-        for job in data
-            .jobs
-            .values_mut()
-            .filter(|job| job.camera == target.camera_id && !job.superseded)
-        {
+        for job in data.jobs.values_mut().filter(|job| {
+            !job.superseded
+                && (job.camera == target.camera_id
+                    || (request.target.is_none() && job.host == host && job.port == target.port))
+        }) {
             ensure!(
                 request.address.is_some()
                     && job.staged.is_none()
@@ -550,14 +638,17 @@ impl Vault {
                 "camera already has a pending enrollment"
             );
             job.superseded = true;
+            job.first_password = None;
         }
         data.jobs.insert(
             request.id,
             Job {
                 camera: target.camera_id.clone(),
-                host: target.host.to_string(),
+                host,
                 port: target.port,
                 request,
+                first_password,
+                password_fingerprint,
                 import_requested: false,
                 superseded: false,
                 rtsp: None,
@@ -572,6 +663,7 @@ impl Vault {
         &self,
         id: Uuid,
         public_id: impl FnOnce(&str) -> Option<String>,
+        listed: impl FnOnce(&str) -> bool,
     ) -> Option<(Status, Option<String>)> {
         let job = self.data.jobs.get(&id)?;
         let verified =
@@ -580,6 +672,8 @@ impl Vault {
         let status = if verified {
             if active.is_some() {
                 Status::Active
+            } else if job.request.target.is_none() && !listed(&job.camera) {
+                Status::Verified
             } else {
                 Status::RestartRequired
             }
@@ -588,7 +682,8 @@ impl Vault {
         };
         Some((
             status,
-            verified.then(|| active.unwrap_or_else(|| job.camera.clone())),
+            (verified && status != Status::Verified)
+                .then(|| active.unwrap_or_else(|| job.camera.clone())),
         ))
     }
 
@@ -626,6 +721,8 @@ impl Vault {
         let factory = job.request.method == EnrollmentMethod::Initialize && !job.import_requested;
         let Some(password) = (if factory {
             Some(String::new())
+        } else if job.request.target.is_none() {
+            job.first_password.clone()
         } else {
             target.import_password.clone()
         }) else {
@@ -667,14 +764,21 @@ impl Vault {
         if !factory {
             let _ = session.logout().await;
             data.devices.insert(job.camera.clone(), old);
+            job.first_password = None;
             job.status = Status::Verified;
             return self.save(data);
         }
         let mut replacement = old.clone();
-        replacement.password = target
-            .initial_password
-            .clone()
-            .unwrap_or_else(generated_password);
+        replacement.password = if job.request.target.is_none() {
+            job.first_password
+                .clone()
+                .context("missing chosen first password")?
+        } else {
+            target
+                .initial_password
+                .clone()
+                .unwrap_or_else(generated_password)
+        };
         ensure!(
             valid_new_password(&replacement.password),
             "invalid first admin password"
@@ -693,6 +797,7 @@ impl Vault {
             return self.save(data);
         };
         job.status = Status::InProgress;
+        job.first_password = None;
         job.staged = Some(replacement.clone());
         self.save(data)?;
         let _ = session.command(59, Some(0), &payload).await;

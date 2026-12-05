@@ -26,7 +26,7 @@ api: {
 }
 ```
 
-Replace the documentation address with a private IPv4 target from the installation network. Configure restricted egress; enrollment accepts only configured RFC1918, link-local or loopback addresses. Use private TLS and a credential directory protected with mode 0700. Store the vault on a persistent local filesystem with atomic rename and durable sync. The bridge stages and verifies credentials in this directory. API callers never receive camera credentials. Files are mode 0600. Back up the vault as sensitive material separately from the bridge configuration.
+Replace the documentation address with a private IPv4 target from the installation network. First-password setup by IP accepts a single RFC1918 IPv4 address. Named and configured targets can also use link-local or loopback addresses. Use private TLS and a credential directory protected with mode 0700. Store the vault on a persistent local filesystem with atomic rename and durable sync. The bridge stages and verifies credentials in this directory. API callers never receive camera credentials. Files are mode 0600. Back up the vault as sensitive material separately from the bridge configuration.
 
 | Method and path under `/api` | Credential | Behavior |
 | --- | --- | --- |
@@ -62,9 +62,9 @@ Replace the documentation address with a private IPv4 target from the installati
 | GET `/cameras/{id}/network/rtsp` | `http.token` | Read the camera's RTSP switch and port over Baichuan. Returns `{"supported":true,"enabled":false,"port":554}` on a camera with RTSP off. A camera without a readable switch returns `{"supported":false}`. |
 | PUT `/cameras/{id}/network/rtsp` | `http.token` | Send `{"enabled":true}` or `{"enabled":false}`. The bridge changes only RTSP, preserves the port, and reads the result back. The contract advertises these routes with `rtspSettings`. |
 | GET `/cameras/{id}/media/{stream}` | `http.token` | Bounded multipart MJPEG stream from H.264 or H.265 video. Each media profile accepts `transport` of `auto` (default), `rtsp` or `baichuan`. For `main` and `sub`, auto tries RTSP/TCP first and uses Baichuan if RTSP fails to deliver a frame. Add `third` on cameras that support a third live profile. It uses the native Baichuan `externStream` and requires `auto` or `baichuan`. Each camera advertises only its configured streams. FFmpeg receives encoded video bytes. Camera credentials stay at the bridge. |
-| GET `/enrollment-targets` | `http.token` | Named targets and `addressLookup`, which advertises lookup of cameras declared in `cameras[]`. |
+| GET `/enrollment-targets` | `http.token` | Named targets, `addressLookup` for configured cameras, and `firstPasswordByAddress` for first-time setup before listing a camera. |
 | GET `/enrollment-targets/identify?address=<IPv4>&method=initialize` | `http.token` | Match the configured camera, sign in and read its UID, reported serial and model. An optional `port` selects its Baichuan port. Use `method=import` for an initialized camera. |
-| POST `/enrollments` | `http.token` | Reserve and begin a UUID operation with target, separate `uid` and/or `serial`, `method` (`initialize` or `import`), and `confirmation: true`. First-password setup requires a UID. For a configured camera, also send its returned `address` and `port`. When `/enrollment-targets` advertises `enableRtsp`, send optional `enableRtsp: true` to enable streaming after verified login. The `rtsp` result is `enabled`, `unsupported`, `failed` or `unverified`. Enrollment status is reported separately. Replaying the operation preserves subsequent manual RTSP edits. |
+| POST `/enrollments` | `http.token` | Reserve and begin a UUID operation with target, separate `uid` and/or `serial`, `method` (`initialize` or `import`), and `confirmation: true`. For first-password setup by IP, omit `target` and send the printed `uid`, private `address`, and `initialPassword`. The default port is 9000. For a configured address lookup, supply the returned target, address and port. When `/enrollment-targets` advertises `enableRtsp`, send optional `enableRtsp: true` to enable streaming after verified login. The `rtsp` result is `enabled`, `unsupported`, `failed` or `unverified`. Enrollment status is reported separately. Replaying the operation preserves subsequent manual RTSP edits. |
 | GET `/enrollments/{id}` and POST `/enrollments/{id}/resume` | `http.token` | Read or continue the persisted operation. Use `{"method":"import"}` after the local setup fallback. |
 | GET/POST `/cameras/{id}/rotation` and POST `/cameras/{id}/rotation/reconcile` | `http.token` | Check status, stage and submit one verified-device change, or verify the staged and previous credentials. POST requires UUID `id` and `confirmation: true`. |
 
@@ -114,7 +114,9 @@ The former `wui` config key is accepted as an alias for `api` during upgrades. C
 
 ### Set the first admin password over the LAN
 
-Add the camera to `cameras[]` with its wired or wireless LAN IP, administrator username, and desired first password. Keep the private vault at `api.storageDirectory`. A minimal example follows.
+Set `api.storageDirectory` to a persistent private vault. In **Settings → Enrollment**, select **Set first admin password by IP**, enter the full printed Device UID, the camera’s private IPv4 address and the new password for `admin` (8–31 printable ASCII characters). Confirm the label and start enrollment. The bridge checks the identity and verifies a fresh login. An unlisted camera returns `verified` and stays outside inventory across restarts.
+
+When you want to display it, add a camera entry with the same endpoint, channel and username and restart the bridge. This example reuses the verified password from the vault.
 
 ```json
 {
@@ -123,14 +125,13 @@ Add the camera to `cameras[]` with its wired or wireless LAN IP, administrator u
     "id": "e1-pro",
     "host": "192.168.1.12",
     "username": "admin",
-    "password": "${REO_CAM_PASSWORD}",
     "baichuanPort": 9000,
     "channel": 0
   }]
 }
 ```
 
-Apply the camera configuration once. In **Settings → Enrollment**, choose the bridge and **Set first admin password**, enter the IP and select **Identify camera**. Leave the port blank to use the unique configured endpoint. Lookup is read-only and returns the camera’s full UID. Check it against the label and confirm **Start enrollment**. The bridge rechecks the identity, sets the configured password (8–31 printable ASCII characters), verifies a fresh login and starts the camera workers immediately. The client receives only identity and enrollment status. For a camera that already uses its configured password, select **Use an existing password** to verify it.
+For a camera already configured with a first-password reference, choose **Use the configured first password** and **Identify camera**. The bridge verifies the printed identity and uses that reference. For an initialized camera with a configured credential, choose **Use an existing password**.
 
 Address lookup supports private IPv4, link-local or loopback entries using `admin`, channel zero and an enabled Baichuan port. Separately declared `api.targets` remain available by name. An existing named target matching the camera ID (or configured stable ID), address and port can stay as an alias and uses the camera entry’s password. A named target can supply `initialPassword`, omit it to generate a password, or specify `importPassword` for an existing login.
 

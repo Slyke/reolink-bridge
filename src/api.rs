@@ -358,19 +358,30 @@ impl Api {
     }
 
     fn enrollment_progress(&self, vault: &Vault, id: Uuid) -> Option<(Status, Option<String>)> {
-        vault.progress(id, |stable| {
-            self.active
-                .iter()
-                .find(|public| {
-                    self.identities[*public] == stable
-                        && self.devices.get(*public).is_some_and(|device| {
-                            vault
-                                .credential(stable)
-                                .is_some_and(|credential| credential.password == device.password)
-                        })
-                })
-                .cloned()
-        })
+        vault.progress(
+            id,
+            |stable| {
+                self.active
+                    .iter()
+                    .find(|public| {
+                        self.identities[*public] == stable
+                            && self.devices.get(*public).is_some_and(|device| {
+                                vault.credential(stable).is_some_and(|credential| {
+                                    credential.password == device.password
+                                })
+                            })
+                    })
+                    .cloned()
+            },
+            |stable| {
+                self.identities.values().any(|key| key == stable)
+                    || self
+                        .config
+                        .targets
+                        .values()
+                        .any(|target| target.camera_id == stable)
+            },
+        )
     }
 
     pub fn camera_identity(&self, id: &str) -> Option<String> {
@@ -921,7 +932,7 @@ async fn targets(
     if !api.authenticated(&headers) {
         return error(StatusCode::UNAUTHORIZED, "API_SCOPE_DENIED", &correlation);
     }
-    Json(json!({"addressLookup":api.vault.is_some(),"enableRtsp":api.vault.is_some(),"targets":api.config.targets.keys().collect::<Vec<_>>(),"correlation_id":correlation.0})).into_response()
+    Json(json!({"addressLookup":api.vault.is_some(),"firstPasswordByAddress":api.vault.is_some(),"enableRtsp":api.vault.is_some(),"targets":api.config.targets.keys().collect::<Vec<_>>(),"correlation_id":correlation.0})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1017,7 +1028,12 @@ async fn enroll(
     };
     let id = body.id;
     if vault
-        .start(body, &api.config.targets, &api.enrollment_cameras)
+        .start(
+            body,
+            &api.config.targets,
+            &api.enrollment_cameras,
+            &api.http_token,
+        )
         .is_err()
     {
         return error(
