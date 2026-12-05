@@ -1131,7 +1131,7 @@ enum AccountUse {
     Management,
 }
 
-async fn password_protocol(session: &mut Session) -> Result<bool> {
+async fn supports_account_management(session: &mut Session) -> Result<bool> {
     let info = session.command(80, None, "").await?;
     let info = xml::document(&info)?;
     let root = info.root_element();
@@ -1200,7 +1200,9 @@ pub async fn list_users(device: &Device) -> Result<(Vec<CameraUser>, bool)> {
         })
         .collect();
     let writable = users.iter().any(|u| u.bridge_login && u.administrator)
-        && password_protocol(&mut session).await.unwrap_or(false);
+        && supports_account_management(&mut session)
+            .await
+            .unwrap_or(false);
     session.logout().await;
     Ok((users, writable))
 }
@@ -1249,10 +1251,12 @@ async fn account_payload(
     password: Option<&str>,
     purpose: AccountUse,
 ) -> Result<String> {
-    ensure!(
-        password_protocol(session).await?,
-        "unsupported device account protocol"
-    );
+    if purpose == AccountUse::Management {
+        ensure!(
+            supports_account_management(session).await?,
+            "unsupported device account protocol"
+        );
+    }
     let raw = session.user_list(operator).await?;
     let doc = xml::document(&raw)?;
     let users = user_nodes(&doc)?;

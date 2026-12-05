@@ -584,12 +584,12 @@ async fn set_first_password_before_listing_camera() -> Result<()> {
 }
 
 #[tokio::test]
-async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
+async fn outdoor_camera_enrolls_by_its_configured_fallback_address() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let vault = directory.path().join("vault");
     std::fs::create_dir(&vault)?;
     std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o700))?;
-    let version = "<body><VersionInfo><name>E1 Pro</name><itemNo>E Series E330</itemNo><hardwareVersion>IPC_NT1NA45MP</hardwareVersion><firmwareVersion>v3.1.0.4417_2412122130</firmwareVersion><serialNumber>FIXTURE-SERIAL</serialNumber></VersionInfo></body>";
+    let version = "<body><VersionInfo><name>E1 Outdoor Pro</name><hardwareVersion>IPC_560SD88MPW</hardwareVersion><firmwareVersion>v3.1.0.5714_2511271366</firmwareVersion><serialNumber>FIXTURE-SERIAL</serialNumber></VersionInfo></body>";
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
         &[91; 48],
@@ -613,8 +613,8 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     let mut body = json!({
         "mqtt":{"url":"mqtt://127.0.0.1:1","baseTopic":"fixture"},
         "http":{"listen":format!("127.0.0.1:{http}"),"token":PRIMARY},
-        "api":{"storageDirectory":vault,"previews":{"cameras":{"e1-pro":{"intervalMs":500}}}},
-        "cameras":[{"id":"e1-pro","stableId":"previous-name","host":"127.0.0.1","username":"admin","password":configured_password,
+        "api":{"storageDirectory":vault,"previews":{"cameras":{"outdoor":{"intervalMs":500}}}},
+        "cameras":[{"id":"outdoor","stableId":"previous-name","hosts":["127.0.0.2","127.0.0.1"],"username":"admin","password":configured_password,
             "onvifPort":null,"baichuanPort":port}]
     });
     std::fs::write(&config, body.to_string())?;
@@ -641,7 +641,7 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     assert_eq!(
         response(
             &client,
-            &format!("{targets}/identify?address=127.0.0.2&method=initialize"),
+            &format!("{targets}/identify?address=127.0.0.3&method=initialize"),
             PRIMARY,
             None
         )
@@ -656,14 +656,14 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
         404
     );
     let found = response(&client, &lookup, PRIMARY, None).await.1;
-    assert_eq!(found["target"], "e1-pro");
+    assert_eq!(found["target"], "outdoor");
     assert_eq!(found["port"], port);
     assert_eq!(found["uid"], UID);
     assert_eq!(found["serial"], "FIXTURE-SERIAL");
-    assert_eq!(found["model"], "E1 Pro");
+    assert_eq!(found["model"], "E1 Outdoor Pro");
     assert!(!found.to_string().contains(configured_password));
     let id = Uuid::new_v4();
-    let mut intent = json!({"id":id,"target":"e1-pro","address":"127.0.0.1","port":port,
+    let mut intent = json!({"id":id,"target":"outdoor","address":"127.0.0.1","port":port,
         "method":"initialize","uid":UID,"serial":"FIXTURE-SERIAL","confirmation":false});
     assert_eq!(
         response(&client, &enroll, PRIMARY, Some(intent.clone()))
@@ -673,7 +673,7 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     );
     intent["confirmation"] = true.into();
     let mut wrong = intent.clone();
-    wrong["address"] = "127.0.0.2".into();
+    wrong["address"] = "127.0.0.3".into();
     assert_eq!(
         response(&client, &enroll, PRIMARY, Some(wrong)).await.0,
         422
@@ -690,7 +690,7 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     let enrolled = response(&client, &enroll, PRIMARY, Some(intent.clone()))
         .await
         .1;
-    assert_eq!(enrolled["camera_id"], "e1-pro");
+    assert_eq!(enrolled["camera_id"], "outdoor");
     assert_eq!(enrolled["status"], "active");
     assert!(!enrolled.to_string().contains(configured_password));
     assert_eq!(
@@ -720,7 +720,7 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     assert_eq!(
         response(
             &client,
-            &format!("{origin}/api/cameras/e1-pro/users"),
+            &format!("{origin}/api/cameras/outdoor/users"),
             PRIMARY,
             None
         )
@@ -801,6 +801,7 @@ async fn e1_pro_factory_enrollment_uses_configured_password_and_hands_off_to_sta
     let version = "<body><VersionInfo><name>E1 Pro</name><itemNo>E Series E330</itemNo><hardwareVersion>IPC_NT1NA45MP</hardwareVersion><firmwareVersion>v3.1.0.4417_2412122130</firmwareVersion><serialNumber>140000000000001</serialNumber></VersionInfo></body>";
     let camera = Arc::new(baichuan::Camera {
         version_info: Some(version.replace("4417", "9999")).into(),
+        reject_read_command: 58.into(),
         password: Some(String::new()).into(),
         ..Default::default()
     });
@@ -844,7 +845,7 @@ async fn e1_pro_factory_enrollment_uses_configured_password_and_hands_off_to_sta
     let unsupported = response(&client, &enrollments, PRIMARY, Some(request.clone())).await;
     assert_eq!(unsupported.1["status"], "local-setup-required");
     assert_eq!(camera.credential_writes.load(Ordering::SeqCst), 0);
-    *camera.version_info.lock().unwrap() = Some(version.into());
+    camera.reject_read_command.store(0, Ordering::SeqCst);
     camera
         .users
         .lock()
