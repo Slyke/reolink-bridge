@@ -38,7 +38,7 @@ Content-Type: application/json
 
 #### `GET /readyz`
 
-An unavailable dependency yields `500` with `ok: false` and the failed check.
+The bridge returns `200` with `ok: true` while it serves requests, including when every camera and the MQTT broker are offline. `degraded` is true if either dependency check is false. During shutdown the bridge returns `503` with `ok: false` while the listener is still reachable.
 
 ```http
 GET /readyz HTTP/1.1
@@ -49,11 +49,12 @@ Content-Type: application/json
 {
   "ok": true,
   "probe": "readiness",
+  "degraded": true,
   "service": "reolink-bridge",
   "version": "0.1.0",
   "buildHash": "unknown",
   "correlation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-  "checks": {"cameras": true, "mqtt": true}
+  "checks": {"cameras": false, "mqtt": false}
 }
 ```
 

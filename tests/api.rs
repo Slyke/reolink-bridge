@@ -493,6 +493,14 @@ async fn configured_camera_enrolls_in_place_by_address() -> Result<()> {
     let targets = format!("{origin}/api/enrollment-targets");
     let lookup = format!("{targets}/identify?address=127.0.0.1&method=initialize");
     let enroll = format!("{origin}/api/enrollments");
+    let (status, readiness) = response(&client, &format!("{origin}/readyz"), PRIMARY, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(readiness["ok"], true);
+    assert_eq!(readiness["degraded"], true);
+    assert_eq!(
+        readiness["checks"],
+        json!({"cameras": false, "mqtt": false})
+    );
     let available = response(&client, &targets, PRIMARY, None).await.1;
     assert_eq!(available["targets"], json!([]));
     assert_eq!(available["addressLookup"], true);

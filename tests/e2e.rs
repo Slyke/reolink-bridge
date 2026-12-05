@@ -296,9 +296,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
     assert_eq!(live["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(live["buildHash"], "unknown");
     assert!(live.get("checks").is_none());
-    let (status, waiting) = probe(&http, address, "/readyz").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(waiting["checks"]["cameras"], false);
+    wait_for_checks(&http, address, json!({"cameras": false, "mqtt": true})).await;
     let failure = http
         .post(&consumer)
         .body("fixture-invalid")
@@ -359,18 +357,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
         "fixture-analytics"
     );
     assert_eq!(retained_seen["state/person"]["active"], false);
-    timeout(Duration::from_secs(8), async {
-        loop {
-            let (status, ready) = probe(&http, address, "/readyz").await;
-            if status == StatusCode::OK {
-                assert_eq!(ready["checks"], json!({"cameras":true,"mqtt":true}));
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("both camera channels and MQTT sessions should become ready");
+    wait_for_checks(&http, address, json!({"cameras": true, "mqtt": true})).await;
 
     for (body, expected) in [
         (include_str!("fixtures/notify-active.xml"), true),
@@ -664,18 +651,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
 
     until(|| fixture.renewals.load(Ordering::SeqCst) > 0).await;
     broker.kill().await.unwrap();
-    timeout(Duration::from_secs(7), async {
-        loop {
-            let (status, failed) = probe(&http, address, "/readyz").await;
-            if status == StatusCode::INTERNAL_SERVER_ERROR && failed["checks"]["mqtt"] == false {
-                assert_eq!(failed["checks"]["cameras"], true);
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("readiness stayed green during the broker outage");
+    wait_for_checks(&http, address, json!({"cameras": true, "mqtt": false})).await;
     assert_eq!(probe(&http, address, "/livez").await.0, StatusCode::OK);
     let mut broker = Command::new("mosquitto")
         .arg("-p")
@@ -685,13 +661,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    timeout(Duration::from_secs(8), async {
-        while probe(&http, address, "/readyz").await.0 != StatusCode::OK {
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("readiness did not recover after the broker restarted");
+    wait_for_checks(&http, address, json!({"cameras": true, "mqtt": true})).await;
 
     assert!(
         Command::new("kill")
@@ -1013,6 +983,26 @@ async fn probe(client: &reqwest::Client, address: SocketAddr, path: &str) -> (St
     let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
     assert_eq!(body["correlation_id"], id);
     (status, body)
+}
+
+async fn wait_for_checks(client: &reqwest::Client, address: SocketAddr, expected: Value) {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let (status, body) = probe(client, address, "/readyz").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["ok"], true);
+            if body["checks"] == expected {
+                assert_eq!(
+                    body["degraded"],
+                    expected["cameras"] == false || expected["mqtt"] == false
+                );
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("bridge did not report dependency checks {expected}"));
 }
 
 fn assert_code(failure: &Value) {

@@ -250,7 +250,7 @@ impl Hub {
         let _ = self.updates.send(Update::Snapshot(snapshot));
     }
 
-    pub fn readiness(&self) -> (bool, bool) {
+    pub fn dependency_health(&self) -> (bool, bool) {
         let cameras = self.cameras.lock().unwrap();
         (
             cameras.values().all(|camera| camera.online),

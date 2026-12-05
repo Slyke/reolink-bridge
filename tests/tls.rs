@@ -198,6 +198,7 @@ async fn check_readiness(client: &reqwest::Client, addr: SocketAddr, mqtt: bool)
     let response = timeout(Duration::from_secs(7), async {
         loop {
             if let Ok(reply) = client.get(format!("https://{addr}/readyz")).send().await {
+                assert_eq!(reply.status(), reqwest::StatusCode::OK);
                 let body: Value = serde_json::from_str(&reply.text().await.unwrap()).unwrap();
                 if body["checks"] == json!({"mqtt":mqtt,"cameras":true}) {
                     break body;
@@ -208,7 +209,8 @@ async fn check_readiness(client: &reqwest::Client, addr: SocketAddr, mqtt: bool)
     })
     .await
     .expect("bridge did not report the expected TLS connection state");
-    assert_eq!(response["ok"], mqtt);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["degraded"], !mqtt);
     assert_eq!(response["version"], VERSION);
     assert_eq!(response["buildHash"], BUILD_HASH);
     let live = client

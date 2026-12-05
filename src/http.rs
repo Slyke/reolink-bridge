@@ -174,14 +174,15 @@ async fn readiness(
     State(app): State<Arc<App>>,
     axum::Extension(id): axum::Extension<CorrelationId>,
 ) -> Response {
-    let (cameras, mqtt) = app.hub.readiness();
-    let ok = cameras && mqtt;
-    let mut payload = probe("readiness", ok, id);
+    let (cameras, mqtt) = app.hub.dependency_health();
+    let ready = !app.stop.is_cancelled();
+    let mut payload = probe("readiness", ready, id);
+    payload["degraded"] = json!(!cameras || !mqtt);
     payload["checks"] = json!({"cameras":cameras,"mqtt":mqtt});
-    let status = if ok {
+    let status = if ready {
         StatusCode::OK
     } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::SERVICE_UNAVAILABLE
     };
     (status, Json(payload)).into_response()
 }

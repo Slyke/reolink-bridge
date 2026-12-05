@@ -89,7 +89,7 @@ Changes are validated and saved atomically in the same config file. The bridge w
 
 ## Health and correlation IDs
 
-`GET /livez` checks whether the listener responds. `GET /readyz` returns 200 after all configured camera event transports and MQTT sessions are ready, or 500 while a required dependency is unavailable. The probes use the same listener as WebSocket and the API.
+`GET /livez` checks whether the listener responds. `GET /readyz` returns 200 while the bridge is serving requests and 503 during shutdown. `checks.cameras` reports whether all configured cameras have an active event transport. `checks.mqtt` reports whether all bridge MQTT sessions are ready. If either check is false, the bridge reports `degraded: true` and continues serving HTTP and WebSocket requests. The probes use the same listener as WebSocket and the API.
 
 ```sh
 curl --fail-with-body \
@@ -101,6 +101,7 @@ curl --fail-with-body \
 {
   "ok": true,
   "probe": "readiness",
+  "degraded": false,
   "service": "reolink-bridge",
   "version": "0.1.0",
   "buildHash": "0123456789ab",
