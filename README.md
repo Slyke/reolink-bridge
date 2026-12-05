@@ -23,7 +23,7 @@ Edit `./local-only/bridge.json5` with your camera and broker settings. Enable ON
 
 ### Cameras with multiple addresses
 
-Specify each camera's endpoints in priority order with `hosts: ["wired.example.net", "wifi.example.net"]`. Existing `host` values still work. The bridge selects the first reachable address and leaves later addresses idle while it works. On a fallback connection, it periodically checks earlier entries starting with the preceding index. A successful check moves the event and metadata subscriptions to the preferred connection. The default recovery interval is 60 seconds. WUI administrators can change it under Settings → Bridges and override it under Settings → Cameras. The availability snapshot includes the selected address, its zero-based index and the effective interval.
+Specify each camera's endpoints in priority order with `hosts: ["wired.example.net", "wifi.example.net"]`. Existing `host` values still work. The bridge selects the first reachable address and leaves later addresses idle while it works. On a fallback connection, it periodically checks earlier entries starting with the preceding index. A successful check moves the event and metadata subscriptions to the preferred connection. The default recovery interval is 60 seconds. WUI administrators can change it under Settings → Network. For a single camera, open Settings → Camera settings → Network and time → Network and Wi-Fi. The availability snapshot includes the selected address, its zero-based index and the effective interval.
 
 ## Container
 
