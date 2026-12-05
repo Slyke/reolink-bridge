@@ -1060,6 +1060,21 @@ impl Vault {
     pub fn credential(&self, camera: &str) -> Option<Credential> {
         self.data.devices.get(camera).cloned()
     }
+
+    pub(super) fn credential_for_device(
+        &self,
+        camera: &str,
+        running: Option<&Device>,
+    ) -> Option<Credential> {
+        let mut credential = self.credential(camera)?;
+        if let Some(device) = running
+            && credential.host.overlaps(&device.host)
+        {
+            // The vault stores addresses. The running device tracks which one is reachable.
+            credential.host = device.host.clone();
+        }
+        Some(credential)
+    }
 }
 
 fn generated_password() -> String {

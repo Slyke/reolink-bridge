@@ -1314,8 +1314,9 @@ async fn rotate(
     if vault.rotation_progress(stable, api.devices.get(&id)) == Status::RestartRequired {
         return progress(Status::RestartRequired, None, &correlation);
     }
-    let old = vault.credential(stable).or_else(|| {
-        let device = api.devices.get(&id)?;
+    let running = api.devices.get(&id);
+    let old = vault.credential_for_device(stable, running).or_else(|| {
+        let device = running?;
         Some(Credential {
             id: stable.to_owned(),
             host: device.host.clone(),
@@ -1327,18 +1328,13 @@ async fn rotate(
             enrolled: false,
         })
     });
-    let Some(mut old) = old else {
+    let Some(old) = old else {
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "API_ROTATION_UNSUPPORTED",
             &correlation,
         );
     };
-    if let Some(running) = api.devices.get(&id)
-        && old.host.overlaps(&running.host)
-    {
-        old.host = running.host.clone();
-    }
     if !matches!(
         timeout(
             Duration::from_secs(53),

@@ -211,16 +211,18 @@ async fn edit(
             uid: body.uid,
             serial: None,
         });
-    let operator = vault.credential(stable).unwrap_or_else(|| Credential {
-        id: stable.into(),
-        host: device.host.clone(),
-        port: device.port,
-        channel: device.channel,
-        username: device.username.clone(),
-        password: device.password.clone(),
-        identifiers,
-        enrolled: false,
-    });
+    let operator = vault
+        .credential_for_device(stable, Some(device))
+        .unwrap_or_else(|| Credential {
+            id: stable.into(),
+            host: device.host.clone(),
+            port: device.port,
+            channel: device.channel,
+            username: device.username.clone(),
+            password: device.password.clone(),
+            identifiers,
+            enrolled: false,
+        });
     if !operator.identifiers.valid() {
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,

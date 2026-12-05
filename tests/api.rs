@@ -872,11 +872,14 @@ async fn e1_pro_factory_enrollment_uses_configured_password_and_hands_off_to_sta
     assert_eq!(previous["devices"]["e1-pro"]["identifiers"]["uid"], UID);
     assert!(previous["devices"]["e1-pro"]["identifiers"]["serial"].is_null());
     previous["devices"]["e1-pro"]["identifiers"]["serial"] = json!("140000000000001");
+    // The stored credential starts on an offline interface. Only the second address serves this camera.
+    let hosts = json!(["127.0.0.2", "127.0.0.1"]);
+    previous["devices"]["e1-pro"]["host"] = hosts.clone();
     std::fs::write(file, serde_json::to_vec(&previous)?)?;
     *camera.version_info.lock().unwrap() =
         Some(version.replace("140000000000001", "140000000000002"));
     body["api"]["targets"] = json!({});
-    body["cameras"] = json!([{"id":"e1-pro","host":"127.0.0.1","username":"admin","password":first_password,
+    body["cameras"] = json!([{"id":"e1-pro","hosts":hosts,"username":"admin","password":first_password,
         "channel":0,"baichuanPort":camera_port,"onvifPort":null,"eventTransport":"auto","ptz":"auto"}]);
     std::fs::write(&config, body.to_string())?;
     let mut restarted = start(&config, &client, &origin).await?;
