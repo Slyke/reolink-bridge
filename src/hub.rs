@@ -82,6 +82,7 @@ struct CameraState {
 }
 
 pub struct Hub {
+    pub spotlights: crate::spotlight::Overrides,
     display_names: BTreeMap<String, String>,
     cameras: Mutex<BTreeMap<String, CameraState>>,
     updates: broadcast::Sender<Update>,
@@ -95,6 +96,7 @@ impl Hub {
     pub fn new(
         camera_ids: BTreeSet<String>,
         display_names: BTreeMap<String, String>,
+        spotlights: crate::spotlight::Overrides,
         callbacks: Arc<Callbacks>,
         secrets: Vec<String>,
         diagnostics: Diagnostics,
@@ -102,6 +104,7 @@ impl Hub {
         let (updates, _) = broadcast::channel(256);
         let hub = Arc::new(Self {
             display_names,
+            spotlights,
             cameras: Mutex::new(
                 camera_ids
                     .into_iter()
@@ -305,13 +308,32 @@ impl Hub {
         );
     }
 
-    pub fn section(&self, id: &str, topic: &str, section: &str, payload: Value) {
+    pub fn section(&self, id: &str, topic: &str, section: &str, mut payload: Value) {
         let mut all = self.cameras.lock().unwrap();
         let camera = all.get_mut(id).unwrap();
+        if topic == "state/settings" && matches!(section, "spotlight" | "spotlight_report") {
+            self.spotlights.annotate(
+                camera
+                    .identity
+                    .as_ref()
+                    .map(|hardware| hardware.value.as_str()),
+                &mut payload,
+            );
+        }
         let mut snapshot = camera.snapshots.get(topic).map_or_else(
             || json!({"camera_id": id}),
             |snapshot| snapshot.payload.clone(),
         );
+        if topic == "state/settings"
+            && section == "spotlight_report"
+            && let Some(light) = snapshot.get_mut("spotlight")
+        {
+            self.spotlights
+                .annotate(camera.identity.as_ref().map(|h| h.value.as_str()), light);
+            if payload["enabled"].is_boolean() {
+                light["enabled"] = payload["enabled"].clone();
+            }
+        }
         snapshot[section] = payload;
         self.store(camera, id, topic, snapshot);
     }
@@ -712,7 +734,14 @@ mod tests {
             diagnostics.clone(),
         );
         let labels = BTreeMap::from([("indoor".to_owned(), "Living Room".to_owned())]);
-        let hub = Hub::new(ids, labels, callbacks, vec![], diagnostics);
+        let hub = Hub::new(
+            ids,
+            labels,
+            Default::default(),
+            callbacks,
+            vec![],
+            diagnostics,
+        );
         let offline_info = hub.snapshot("indoor", "info").unwrap();
         assert_eq!(offline_info.payload["displayName"], "Living Room");
         assert!(offline_info.payload["stable_id"].is_null());

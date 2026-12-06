@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use roxmltree::{Document, Node};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -24,6 +24,10 @@ pub enum Control {
     SpotlightBrightness {
         brightness: u8,
     },
+    SpotlightMode {
+        mode: SpotlightMode,
+    },
+    SpotlightHold {},
     StatusLed {
         enabled: bool,
     },
@@ -51,6 +55,74 @@ pub enum Control {
 
 fn light_duration() -> u16 {
     60
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotlightMode {
+    Off,
+    Motion,
+}
+
+impl SpotlightMode {
+    fn vendor(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Motion => "1",
+        }
+    }
+}
+
+fn spotlight_led_flags(raw: &str, channel: u8) -> Option<u32> {
+    let doc = xml::document(raw).ok()?;
+    let root = xml::find(doc.root_element(), "Support")?;
+    let item = root.descendants().find(|node| {
+        node.has_tag_name("item")
+            && xml::child(*node, "chnID")
+                .or_else(|| xml::child(*node, "channelId"))
+                .and_then(xml::text)
+                .and_then(|id| id.parse::<u8>().ok())
+                == Some(channel)
+    })?;
+    xml::child(item, "ledCtrl")
+        .and_then(xml::text)?
+        .parse()
+        .ok()
+}
+
+async fn check_spotlight(session: &mut Session, channel: u8) -> Result<Option<u32>> {
+    let flags = match session.command(199, None, "").await {
+        Ok(reply) => spotlight_led_flags(&reply, channel),
+        Err(error)
+            if error
+                .downcast_ref::<super::wire::Rejected>()
+                .is_some_and(|rejected| matches!(rejected.status(), 400 | 404 | 405 | 501)) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    // Cameras with only a status LED can still return a generic FloodlightTask.
+    // Older firmware may omit ledCtrl; its channel-specific task remains the fallback.
+    ensure!(
+        flags.is_none_or(|bits| bits & 0b110 == 0b110),
+        "camera reports no spotlight on this channel"
+    );
+    Ok(flags)
+}
+
+fn spotlight_modes(node: Node<'_, '_>, flags: Option<u32>) -> Vec<SpotlightMode> {
+    let Some(current) = xml::child(node, "alarmMode")
+        .and_then(xml::text)
+        .and_then(|v| v.parse::<u8>().ok())
+    else {
+        return Vec::new();
+    };
+    let mut modes = vec![SpotlightMode::Off];
+    if current == 1 || flags.is_some_and(|bits| bits & 64 == 0) {
+        modes.push(SpotlightMode::Motion);
+    }
+    modes
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -156,7 +228,11 @@ impl Control {
             Self::RecordingSchedule(change) => change.validate()?,
             Self::TimeLapse(change) => change.validate()?,
             Self::Ptz { action } => action.validate()?,
-            Self::StatusLed { .. } | Self::IrLed { .. } | Self::ImageOrientation { .. } => {}
+            Self::SpotlightHold { .. }
+            | Self::SpotlightMode { .. }
+            | Self::StatusLed { .. }
+            | Self::IrLed { .. }
+            | Self::ImageOrientation { .. } => {}
         }
         Ok(())
     }
@@ -278,6 +354,11 @@ impl Settings {
         if matches!(self, Self::Image) {
             return super::orientation::inspect(session, channel).await;
         }
+        let led_flags = if matches!(self, Self::Spotlight) {
+            check_spotlight(session, channel).await?
+        } else {
+            None
+        };
         let raw = self.read(session, channel).await?;
         let doc = xml::document(&raw)?;
         let node = self.root(&doc, channel)?;
@@ -291,7 +372,7 @@ impl Settings {
                 json!({"status_led": supported("status_led"), "ir_led": supported("ir_mode")})
             }
             Self::Spotlight => json!({
-                "manual": true, "brightness": supported("brightness"),
+                "manual": true, "hold": true, "brightness": supported("brightness"), "modes": spotlight_modes(node, led_flags),
                 "brightness_min": status["brightness_min"], "brightness_max": status["brightness_max"],
             }),
             Self::Motion => {
@@ -306,12 +387,112 @@ impl Settings {
     }
 }
 
-pub async fn apply(device: &Device, command: &Control) -> Result<(&'static str, Value, bool)> {
+pub async fn apply(
+    device: &Device,
+    command: &Control,
+    uid: Option<&str>,
+    overrides: &crate::spotlight::Overrides,
+) -> Result<(&'static str, Value, bool)> {
+    use crate::spotlight::{HOLD_SECONDS, Override};
     command.validate()?;
+    let hold = matches!(command, Control::SpotlightHold { .. });
+    let lighting = matches!(
+        command,
+        Control::Spotlight { .. } | Control::SpotlightMode { .. }
+    ) || hold;
+    ensure!(
+        !hold || uid.is_some(),
+        "holding the spotlight requires a verified device identity"
+    );
+    if lighting
+        && !hold
+        && let Some(uid) = uid
+    {
+        // Cancel renewal even if the subsequent write finds the camera offline.
+        overrides.set(uid, None)?;
+    }
     let mut session = device.connect().await?;
-    let result = apply_connected(&mut session, device.channel, command).await;
+    let result = async {
+        if lighting && let Some(uid) = uid {
+            let observed = crate::identity::native(device, &mut session, None).await?;
+            ensure!(
+                observed.is_some_and(|id| id.value == uid),
+                "camera identity changed before spotlight control"
+            );
+        }
+        let held_command = Control::Spotlight {
+            enabled: true,
+            duration_seconds: HOLD_SECONDS,
+        };
+        let started = chrono::Utc::now();
+        let response = apply_connected(
+            &mut session,
+            device.channel,
+            if hold { &held_command } else { command },
+        )
+        .await?;
+        if let Some(uid) = uid {
+            match command {
+                Control::SpotlightHold {} => overrides.set(uid, Some(Override::Held))?,
+                Control::Spotlight {
+                    enabled: true,
+                    duration_seconds,
+                } => {
+                    overrides.set(
+                        uid,
+                        Some(Override::Timed {
+                            until: started
+                                + chrono::Duration::seconds(i64::from(*duration_seconds)),
+                        }),
+                    )?;
+                }
+                _ => (),
+            }
+        }
+        Ok(response)
+    }
+    .await;
     session.logout().await;
     result
+}
+
+async fn manual_light(
+    session: &mut Session,
+    channel: u8,
+    enabled: bool,
+    duration_seconds: u16,
+) -> Result<Option<bool>> {
+    // A matching push confirms the actual light. Some cameras first send the previous state.
+    let _ = session.subscribe().await;
+    session.pushes.clear();
+    let desired = u8::from(enabled);
+    let body = format!(
+        r#"<body><FloodlightManual version="1.1"><channelId>{channel}</channelId><status>{desired}</status><duration>{duration_seconds}</duration></FloodlightManual></body>"#
+    );
+    session.command(288, Some(channel), &body).await?;
+    let mut last = None;
+    let _ = timeout(Duration::from_millis(1500), async {
+        loop {
+            let packet = match session.pushes.pop_front() {
+                Some(packet) => packet,
+                None => match session.read().await {
+                    Ok(packet) => packet,
+                    Err(_) => break,
+                },
+            };
+            if packet.command == 291
+                && let Ok(body) = session.decode(&packet)
+                && let Some(state) = spotlight_report(&body, channel)
+            {
+                last = Some(state);
+                if state == enabled {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    Ok(last)
 }
 
 async fn apply_connected(
@@ -328,6 +509,12 @@ async fn apply_connected(
     if let Control::ImageOrientation { action } = command {
         return super::orientation::apply(session, channel, *action).await;
     }
+    let led_flags = match command {
+        Control::Spotlight { .. }
+        | Control::SpotlightBrightness { .. }
+        | Control::SpotlightMode { .. } => check_spotlight(session, channel).await?,
+        _ => None,
+    };
     if let Control::Spotlight {
         enabled,
         duration_seconds,
@@ -336,31 +523,7 @@ async fn apply_connected(
         let raw = Settings::Spotlight.read(session, channel).await?;
         let doc = xml::document(&raw)?;
         Settings::Spotlight.root(&doc, channel)?;
-        // An event subscription can provide the physical state on models whose settings omit it.
-        let _ = session.subscribe().await;
-        session.pushes.clear();
-        let value = u8::from(*enabled);
-        let body = format!(
-            r#"<body><FloodlightManual version="1.1"><channelId>{channel}</channelId>
-            <status>{value}</status><duration>{duration_seconds}</duration></FloodlightManual></body>"#
-        );
-        session.command(288, Some(channel), &body).await?;
-        let report = timeout(Duration::from_millis(1500), async {
-            loop {
-                let packet = match session.pushes.pop_front() {
-                    Some(packet) => packet,
-                    None => session.read().await.ok()?,
-                };
-                if packet.command == 291
-                    && let Some(state) = spotlight_report(&session.decode(&packet).ok()?, channel)
-                {
-                    return Some(state);
-                }
-            }
-        })
-        .await
-        .ok()
-        .flatten();
+        let report = manual_light(session, channel, *enabled, *duration_seconds).await?;
         let verified = report == Some(*enabled);
         return Ok((
             "spotlight_report",
@@ -369,7 +532,12 @@ async fn apply_connected(
         ));
     }
 
-    let (settings, setter, edits) = match command {
+    let (settings, setter, mut edits) = match command {
+        Control::SpotlightMode { mode } => (
+            Settings::Spotlight,
+            290,
+            vec![(vec!["alarmMode"], mode.vendor().into())],
+        ),
         Control::SpotlightBrightness { brightness } => (
             Settings::Spotlight,
             290,
@@ -427,6 +595,7 @@ async fn apply_connected(
             (Settings::Ai(*class), 343, edits)
         }
         Control::Spotlight { .. }
+        | Control::SpotlightHold { .. }
         | Control::ImageOrientation { .. }
         | Control::RecordingSchedule(_)
         | Control::TimeLapse(_) => unreachable!(),
@@ -435,6 +604,15 @@ async fn apply_connected(
     let raw = settings.read(session, channel).await?;
     let doc = xml::document(&raw)?;
     let node = settings.root(&doc, channel)?;
+    if let Control::SpotlightMode { mode } = command {
+        ensure!(
+            spotlight_modes(node, led_flags).contains(mode),
+            "camera does not support the requested automatic spotlight mode"
+        );
+        if xml::child(node, "enable").is_some() {
+            edits.push((vec!["enable"], mode.vendor().into()));
+        }
+    }
     if let Control::SpotlightBrightness { brightness } = command {
         let numeric = |field, fallback| {
             xml::value(node, field)
@@ -451,7 +629,7 @@ async fn apply_connected(
     let raw = settings.read(session, channel).await?;
     let doc = xml::document(&raw)?;
     let node = settings.root(&doc, channel)?;
-    let verified = edits.iter().all(|(path, expected)| {
+    let mut verified = edits.iter().all(|(path, expected)| {
         field(node, path).and_then(xml::text).is_some_and(|value| {
             value == expected
                 || value
@@ -461,7 +639,23 @@ async fn apply_connected(
                     .is_some_and(|(a, b)| a == b)
         })
     });
-    Ok((settings.key(), settings.status(node), verified))
+    let mut state = settings.status(node);
+    if verified && matches!(command, Control::SpotlightMode { .. }) {
+        // Release a preceding manual light immediately. Its one-second override
+        // expires before the camera resumes its configured motion policy.
+        let observed = manual_light(session, channel, false, 1).await?;
+        if matches!(
+            command,
+            Control::SpotlightMode {
+                mode: SpotlightMode::Off
+            }
+        ) && observed == Some(true)
+        {
+            verified = false;
+        }
+        state["enabled"] = json!(observed);
+    }
+    Ok((settings.key(), state, verified))
 }
 
 fn field<'a, 'input>(node: Node<'a, 'input>, path: &[&str]) -> Option<Node<'a, 'input>> {

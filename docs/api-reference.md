@@ -741,6 +741,8 @@ For HTTP put the left column in `command`. For WS put it in `command` on the `co
 | --- | --- |
 | `{"setting":"spotlight","enabled":true,"duration_seconds":30}` | `{"enabled":true,"received_at":"2026-11-23T17:30:00.000Z"}` |
 | `{"setting":"spotlight_brightness","brightness":60}` | `{"enabled":true,"brightness":60}` |
+| `{"setting":"spotlight_mode","mode":"off"}` | `{"mode":0,"held":false,"brightness":60}` |
+| `{"setting":"spotlight_hold"}` | `{"enabled":true,"held":true}` |
 | `{"setting":"status_led","enabled":false}` | `{"status_led":false,"ir_mode":"auto"}` |
 | `{"setting":"ir_led","mode":"auto"}` | `{"status_led":false,"ir_mode":"auto"}` |
 | `{"setting":"motion_detection","enabled":true,"sensitivity":40}` | `{"enabled":true,"sensitivity":40}` |
@@ -749,7 +751,7 @@ For HTTP put the left column in `command`. For WS put it in `command` on the `co
 | `{"setting":"recording_schedule","schedule":{"kind":"continuous","enable_hours":[8,9],"disable_hours":[]}}` | `{"enabled":true,"schedules":{"continuous":"000000001100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}}` |
 | `{"setting":"time_lapse","enabled":true,"interval_seconds":60,"format":"jpeg","stream":"sub","overwrite":true}` | `{"enabled":true,"configured":true,"interval_seconds":60,"format":"jpeg","stream":"sub","overwrite":true}` |
 
-Spotlight duration is 1–180 seconds (default 60). IR mode is `auto` or `off`. Motion accepts either or both of `enabled` and `sensitivity` (1–50). AI accepts `sensitivity` (0–100), `delay_seconds` (0–8), or both, for `person`, `vehicle`, `pet`, `face` or `package`. Orientation actions are `hflip`, `vflip`, `clockwise` and `counterclockwise`. A recording schedule can change `enabled`, `schedule` or both. Kinds are `continuous`, `motion`, `person`, `vehicle`, `pet`, `face`, `package` and `doorbell`. Hour indices are 0–167 and must be unique across both lists. Time-lapse accepts a nonempty subset of its fields, with a 2–21600 second interval, `jpeg` or `mp4`, and `main` or `sub`.
+Spotlight duration is 1–180 seconds (default 60). For automatic lighting, choose an advertised value from `controls.spotlight.modes`. `off` disables automatic lighting and `motion` turns the spotlight on for motion at night. The bridge reads the mode back after writing it. The camera’s detection and recording settings are independent. When `controls.spotlight.hold` is true, `spotlight_hold` renews the manual light every minute until a new manual or automatic lighting command cancels it. The bridge checks the hardware identity on the renewal connection. With `api.storageDirectory` configured, held intent survives a bridge restart. If the bridge loses contact, the last 180-second native timer expires. A timed `spotlight` command publishes `temporary_until` and returns to the camera’s configured automatic mode when that timer ends. IR mode is `auto` or `off`. Motion accepts either or both of `enabled` and `sensitivity` (1–50). AI accepts `sensitivity` (0–100), `delay_seconds` (0–8), or both, for `person`, `vehicle`, `pet`, `face` or `package`. Orientation actions are `hflip`, `vflip`, `clockwise` and `counterclockwise`. A recording schedule can change `enabled`, `schedule` or both. Kinds are `continuous`, `motion`, `person`, `vehicle`, `pet`, `face`, `package` and `doorbell`. Hour indices are 0–167 and must be unique across both lists. Time-lapse accepts a nonempty subset of its fields, with a 2–21600 second interval, `jpeg` or `mp4`, and `main` or `sub`.
 
 ### Pan, tilt and zoom
 
@@ -787,7 +789,7 @@ Content-Type: application/json
 | Path `{group}` | Typical fields in `values` | Command setting |
 | --- | --- | --- |
 | `leds` | status_led, ir_mode | `status_led`, `ir_led` |
-| `spotlight` | enabled, brightness, brightness_min, brightness_max, mode | `spotlight`, `spotlight_brightness` |
+| `spotlight` | enabled, brightness, brightness_min, brightness_max, mode | `spotlight`, `spotlight_brightness`, `spotlight_mode`, `spotlight_hold` |
 | `motion` | enabled, sensitivity (under motion_detection) | `motion_detection` |
 | `ai` | sensitivity, delay_seconds (under ai_person, ai_vehicle, ai_pet, ai_face or ai_package) | `ai_detection` |
 | `image` | hflip, vflip, rotation | `image_orientation` |

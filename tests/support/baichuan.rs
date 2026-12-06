@@ -21,6 +21,9 @@ const IV: &[u8; 16] = b"0123456789abcdef";
 #[derive(Default)]
 pub struct Camera {
     pub led: AtomicBool,
+    pub has_spotlight: AtomicBool,
+    pub manual_lights: Mutex<Vec<(bool, u16, std::time::Instant)>>,
+    pub spotlight_xml: Mutex<Option<String>>,
     pub mirror: AtomicBool,
     pub flip: AtomicBool,
     pub rotation: AtomicI32,
@@ -272,6 +275,20 @@ impl Camera {
                 socket.write_u32_le(0).await?;
             }
             socket.write_all(&reply).await?;
+            if command == 288 && status == 200 {
+                let on = self.manual_lights.lock().unwrap().last().unwrap().0;
+                // A prior state can arrive before the matching status notification.
+                for state in [!on, on] {
+                    let mut push = format!("<body><FloodlightStatusList><FloodlightStatus><channel>0</channel><status>{}</status></FloodlightStatus></FloodlightStatusList></body>", u8::from(state)).into_bytes();
+                    cfb_mode::Encryptor::<Aes128>::new((&key).into(), IV.into()).encrypt(&mut push);
+                    let mut event_header = header;
+                    event_header[4..8].copy_from_slice(&291u32.to_le_bytes());
+                    event_header[8..12].copy_from_slice(&(push.len() as u32).to_le_bytes());
+                    socket.write_all(&event_header).await?;
+                    socket.write_u32_le(0).await?;
+                    socket.write_all(&push).await?;
+                }
+            }
             if command == 3 && status == 200 {
                 let request = roxmltree::Document::parse(std::str::from_utf8(&body[offset..])?)?;
                 let handle = field(&request, "handle")
@@ -621,8 +638,9 @@ impl Camera {
                 let kind = if self.ptz.load(Ordering::SeqCst) { 2 } else { 0 };
                 let control = if kind == 2 { 64 } else { 0 };
                 let presets = if kind == 2 { 1 } else { 0 };
+                let led_ctrl = if self.has_spotlight.load(Ordering::SeqCst) { 7 } else { 1 };
                 let replay=if self.video_delete_disabled.load(Ordering::SeqCst) { 0 } else { 8 };
-                format!("<body><Support><replayVersion>{replay}</replayVersion><item><chnID>0</chnID><timelapse>3</timelapse><ptzType>{kind}</ptzType><ptzControl>{control}</ptzControl><ptzPreset>{presets}</ptzPreset></item><item><chnID>1</chnID><ptzType>0</ptzType><ptzControl>0</ptzControl></item></Support></body>")
+                format!("<body><Support><replayVersion>{replay}</replayVersion><item><chnID>0</chnID><ledCtrl>{led_ctrl}</ledCtrl><timelapse>3</timelapse><ptzType>{kind}</ptzType><ptzControl>{control}</ptzControl><ptzPreset>{presets}</ptzPreset></item><item><chnID>1</chnID><ptzType>0</ptzType><ptzControl>0</ptzControl></item></Support></body>")
             }
             18 | 19 | 190 | 294 | 295 | 433 if !self.ptz.load(Ordering::SeqCst) => {
                 return Ok((405, String::new()));
@@ -699,6 +717,26 @@ impl Camera {
             }
             80 => self.version_info.lock().unwrap().clone().unwrap_or_else(|| "<body><VersionInfo><name>Test Camera</name><itemNo>CAM-001</itemNo><hardwareVersion>IPC_NT1NO24MP</hardwareVersion><firmwareVersion>v3.1.0.6198_2604102075</firmwareVersion><serialNumber>FIXTURE-SERIAL</serialNumber></VersionInfo></body>".into()),
             114 => "<body><Uid><uid>952700FIXTURE0001</uid></Uid></body>".into(),
+            289 => self.spotlight_xml.lock().unwrap().clone().unwrap_or_else(|| {
+                "<body><FloodlightTask><channel>0</channel><alarmMode>1</alarmMode><enable>1</enable><brightness_cur>20</brightness_cur><detectType>people,dog_cat</detectType></FloodlightTask></body>".into()
+            }),
+            288 => {
+                let doc = roxmltree::Document::parse(body)?;
+                let on = field(&doc, "status") == Some("1");
+                let duration: u16 = field(&doc, "duration").unwrap().parse()?;
+                self.manual_lights.lock().unwrap().push((on, duration, std::time::Instant::now()));
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                String::new()
+            }
+            290 => {
+                let doc = roxmltree::Document::parse(body)?;
+                ensure!(field(&doc, "detectType") == Some("people,dog_cat"));
+                ensure!(field(&doc, "brightness_cur") == Some("20"));
+                ensure!(field(&doc, "alarmMode") == field(&doc, "enable"));
+                *self.spotlight_xml.lock().unwrap() = Some(body[doc.root_element().range()].to_owned());
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                String::new()
+            }
             208 => {
                 let state = if self.led.load(Ordering::SeqCst) { "open" } else { "close" };
                 format!("<body><LedState><channelId>0</channelId><state>auto</state><lightState>{state}</lightState><untouched>19</untouched></LedState></body>")

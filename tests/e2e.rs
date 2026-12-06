@@ -171,6 +171,7 @@ async fn local_broker_http_websocket_and_camera_controls() {
     // An identity read can lose its connection while other camera services are healthy.
     mock.drop_uid_reply.store(true, Ordering::SeqCst);
     mock.ptz.store(true, Ordering::SeqCst);
+    mock.has_spotlight.store(true, Ordering::SeqCst);
     let baichuan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let baichuan_port = baichuan_listener.local_addr().unwrap().port();
     tokio::spawn(mock.clone().serve(baichuan_listener));
@@ -530,6 +531,75 @@ async fn local_broker_http_websocket_and_camera_controls() {
     assert_eq!(failure["errorKey"], "CONTROL_VALIDATION_FAILED");
     assert_code(&failure);
     assert!(!failure.to_string().contains("cause"));
+    // Some indoor cameras acknowledge spotlight writes despite reporting only a status LED.
+    mock.has_spotlight.store(false, Ordering::SeqCst);
+    let before_light = mock.writes.load(Ordering::SeqCst);
+    for command in [
+        json!({"setting":"spotlight","enabled":true}),
+        json!({"setting":"spotlight_brightness","brightness":20}),
+        json!({"setting":"spotlight_hold"}),
+        json!({"setting":"spotlight_mode","mode":"off"}),
+    ] {
+        let denied = request(
+            &mut websocket,
+            json!({"id":command["setting"],"op":"control","camera_id":"lab","command":command}),
+        )
+        .await;
+        assert_eq!(denied["ok"], false, "{denied}");
+    }
+    assert_eq!(mock.writes.load(Ordering::SeqCst), before_light);
+    mock.has_spotlight.store(true, Ordering::SeqCst);
+    for (mode, expected) in [("off", 0), ("motion", 1)] {
+        let changed = request(
+            &mut websocket,
+            json!({"id":mode,"op":"control","camera_id":"lab",
+            "command":{"setting":"spotlight_mode","mode":mode}}),
+        )
+        .await;
+        assert_eq!(changed["verified"], true, "{changed}");
+        assert_eq!(changed["state"]["mode"], expected);
+    }
+    assert_eq!(mock.writes.load(Ordering::SeqCst), before_light + 4);
+    let hold = request(
+        &mut websocket,
+        json!({"id":"hold","op":"control","camera_id":"lab",
+        "command":{"setting":"spotlight_hold"}}),
+    )
+    .await;
+    assert_eq!(hold["verified"], true, "{hold}");
+    assert_eq!(hold["state"]["held"], true);
+    let before_renewal = mock.manual_lights.lock().unwrap().len();
+    timeout(Duration::from_secs(70), async {
+        while mock.manual_lights.lock().unwrap().len() == before_renewal {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("held spotlight was not renewed");
+    let timed = request(
+        &mut websocket,
+        json!({"id":"timed","op":"control","camera_id":"lab",
+        "command":{"setting":"spotlight","enabled":true,"duration_seconds":1}}),
+    )
+    .await;
+    assert_eq!(timed["verified"], true, "{timed}");
+    assert_eq!(timed["state"]["held"], false);
+    assert!(timed["state"]["temporary_until"].is_string());
+    let (on, duration, started) = *mock.manual_lights.lock().unwrap().last().unwrap();
+    assert!(on);
+    assert_eq!(duration, 1);
+    tokio::time::sleep_until((started + Duration::from_secs(u64::from(duration))).into()).await;
+    let released = request(
+        &mut websocket,
+        json!({"id":"always-off","op":"control","camera_id":"lab",
+        "command":{"setting":"spotlight_mode","mode":"off"}}),
+    )
+    .await;
+    assert_eq!(released["verified"], true, "{released}");
+    assert_eq!(released["state"]["enabled"], false);
+    assert_eq!(released["state"]["held"], false);
+    assert!(released["state"]["temporary_until"].is_null());
+
     let scheduled = request(&mut websocket, json!({"id":"schedule", "op":"control", "camera_id":"lab",
         "command":{"setting":"recording_schedule","schedule":{"kind":"continuous","enable_hours":[32,167],"disable_hours":[]}}})).await;
     assert_eq!(scheduled["ok"], true, "{scheduled}");

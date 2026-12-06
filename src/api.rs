@@ -957,6 +957,12 @@ async fn settings(
             for &group in &groups {
                 let (mut value, _) = group.inspect(&mut session, device.channel).await?;
                 value.as_object_mut().unwrap().remove("vendor");
+                if matches!(group, Settings::Spotlight) {
+                    let hardware = api.hub().identity(&id);
+                    api.hub()
+                        .spotlights
+                        .annotate(hardware.as_ref().map(|h| h.value.as_str()), &mut value);
+                }
                 values.insert(group.key().into(), value);
             }
             session.logout().await;

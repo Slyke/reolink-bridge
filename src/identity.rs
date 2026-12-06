@@ -80,7 +80,7 @@ pub fn native_serial(root: roxmltree::Node<'_, '_>) -> Option<HardwareId> {
         .find(|id| id.value.len() >= 4 && !id.value.bytes().all(|b| b.is_ascii_digit()))
 }
 
-async fn native(
+pub(crate) async fn native(
     device: &Device,
     session: &mut Session,
     soap: Option<HardwareId>,

@@ -453,12 +453,39 @@ impl CameraTask {
         capabilities: &SyncMutex<ptz::Capabilities>,
     ) {
         let mut recent: VecDeque<(String, Control, Value)> = VecDeque::new();
-        while let Some(request) = tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => None,
-            Some(command) = stops.recv() => Some(command),
-            command = rx.recv() => command,
-        } {
+        let mut renew = interval(Duration::from_secs(crate::spotlight::RENEW_SECONDS));
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut renewal_failed = false;
+        loop {
+            let Some(request) = (tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => None,
+                Some(command) = stops.recv() => Some(command),
+                _ = renew.tick() => {
+                    let hardware = self.hub.identity(&self.config.id);
+                    if let (Some(device), Some(hardware)) = (&self.baichuan, hardware)
+                        && self.hub.spotlights.is_held(&hardware.value) {
+                        let _guard = lock.lock().await;
+                        let result = reolink::control::apply(device, &Control::SpotlightHold {}, Some(&hardware.value), &self.hub.spotlights).await;
+                        match result {
+                            Ok((section, state, _)) => {
+                                self.hub.section(&self.config.id, "state/settings", section, state);
+                                renewal_failed = false;
+                            }
+                            Err(error) if !renewal_failed => {
+                                self.hub.diagnostics.error("camera::spotlight", "CONTROL_WRITE_OR_READBACK_FAILED", None,
+                                    json!({"cameraId":self.config.id,"operation":"renew held spotlight"}), Some(error));
+                                renewal_failed = true;
+                            }
+                            Err(_) => (),
+                        }
+                    } else { renewal_failed = false; }
+                    continue;
+                }
+                command = rx.recv() => command,
+            }) else {
+                break;
+            };
             if !request.control.ptz_action().is_some_and(ptz::Action::stop)
                 && let Some(id) = &request.replay_id
                 && let Some((_, command, reply)) =
@@ -502,7 +529,12 @@ impl CameraTask {
                         anyhow!("command expired before execution"),
                     ));
                 }
-                reolink::control::apply(device, &request.control)
+                let hardware = self.hub.identity(&self.config.id);
+                let uid = hardware
+                    .as_ref()
+                    .map(|h| h.value.as_str())
+                    .or(self.last_identity.as_deref());
+                reolink::control::apply(device, &request.control, uid, &self.hub.spotlights)
                     .await
                     .map_err(|error| ("CONTROL_WRITE_OR_READBACK_FAILED", error))
             }

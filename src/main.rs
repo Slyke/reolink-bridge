@@ -10,6 +10,7 @@ mod model;
 mod mqtt;
 mod onvif;
 mod reolink;
+mod spotlight;
 mod tls;
 mod xml;
 
@@ -160,6 +161,10 @@ async fn run(
         })
         .collect();
     let snapshot_slot = Arc::new(Semaphore::new(1));
+    let light_directory = config
+        .api
+        .as_ref()
+        .and_then(|api| api.storage_directory.clone());
     let api = api::Api::prepare(
         config.api.take().unwrap_or_default(),
         diagnostics,
@@ -307,6 +312,7 @@ async fn run(
     let hub = hub::Hub::new(
         camera_ids,
         display_names,
+        spotlight::Overrides::open(light_directory.as_deref())?,
         callbacks,
         secrets,
         diagnostics.clone(),
