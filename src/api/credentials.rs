@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{Camera, valid_id},
-    reolink::wire::{Device, Session},
+    reolink::wire::{Device, Rejected, Session},
     xml,
 };
 
@@ -367,6 +367,7 @@ pub enum Status {
     RestartRequired,
     Active,
     PreviousCredentialValid,
+    CameraRejected(u16),
     InProgress,
     NotStarted,
 }
@@ -920,7 +921,7 @@ impl Vault {
             "retired or over-limit rotation ID"
         );
         let mut data = self.data.clone();
-        // Rotation is gated to an authenticated, verified binding and an explicitly supported password protocol.
+        // Verify the bound camera before staging a change to the bridge login.
         let mut session = old.device().connect().await?;
         ensure!(
             identified(&mut session, &old.identifiers).await,
@@ -967,9 +968,13 @@ impl Vault {
             !self.data.spent_rotations.contains(&id),
             "operation ID conflict"
         );
+        let mut rejection = None;
         if let Some(previous) = self.data.user_changes.get(&id) {
             ensure!(previous.matches(camera, edit), "operation ID conflict");
-            if previous.status == Status::Verified {
+            if matches!(
+                previous.status,
+                Status::Verified | Status::CameraRejected(_)
+            ) {
                 return Ok(previous.status);
             }
             // A disconnected write may have succeeded. Replays only perform readback.
@@ -1004,13 +1009,17 @@ impl Vault {
                 },
             );
             self.save(data)?;
-            let _ = session.command(59, Some(0), &payload).await;
+            if let Err(error) = session.command(59, Some(0), &payload).await {
+                rejection = error.downcast_ref::<Rejected>().map(Rejected::status);
+            }
         }
         let verified = verify_account(operator, username, action, password)
             .await
             .unwrap_or(false);
         let status = if verified {
             Status::Verified
+        } else if let Some(code) = rejection {
+            Status::CameraRejected(code)
         } else {
             Status::RecoveryRequired
         };
@@ -1131,24 +1140,6 @@ enum AccountUse {
     Management,
 }
 
-async fn supports_account_management(session: &mut Session) -> Result<bool> {
-    let info = session.command(80, None, "").await?;
-    let info = xml::document(&info)?;
-    let root = info.root_element();
-    Ok(
-        match (
-            xml::value(root, "hardwareVersion"),
-            xml::value(root, "firmwareVersion"),
-        ) {
-            (Some("IPC_NT1NO24MP"), Some("v3.1.0.6198_2604102075")) => true,
-            (Some("IPC_NT1NA45MP"), Some("v3.1.0.4417_2412122130")) => {
-                xml::value(root, "itemNo") == Some("E Series E330")
-            }
-            _ => false,
-        },
-    )
-}
-
 #[derive(Serialize)]
 pub struct CameraUser {
     username: String,
@@ -1184,7 +1175,7 @@ fn field<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
     xml::child(node, name).and_then(xml::text)
 }
 
-pub async fn list_users(device: &Device) -> Result<(Vec<CameraUser>, bool)> {
+pub async fn list_users(device: &Device) -> Result<Vec<CameraUser>> {
     let mut session = device.connect().await?;
     let raw = session.user_list(&device.username).await?;
     let doc = xml::document(&raw)?;
@@ -1199,12 +1190,8 @@ pub async fn list_users(device: &Device) -> Result<(Vec<CameraUser>, bool)> {
             }
         })
         .collect();
-    let writable = users.iter().any(|u| u.bridge_login && u.administrator)
-        && supports_account_management(&mut session)
-            .await
-            .unwrap_or(false);
     session.logout().await;
-    Ok((users, writable))
+    Ok(users)
 }
 
 async fn verify_account(
@@ -1251,12 +1238,6 @@ async fn account_payload(
     password: Option<&str>,
     purpose: AccountUse,
 ) -> Result<String> {
-    if purpose == AccountUse::Management {
-        ensure!(
-            supports_account_management(session).await?,
-            "unsupported device account protocol"
-        );
-    }
     let raw = session.user_list(operator).await?;
     let doc = xml::document(&raw)?;
     let users = user_nodes(&doc)?;

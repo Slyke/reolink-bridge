@@ -1726,6 +1726,7 @@ async fn single_psk_enrollment_and_interrupted_rotation_recover_after_restart() 
     let after = response(&client, &network, PRIMARY, None).await.1;
     assert_eq!(after["wifi"]["ssid"], change["ssid"]);
     assert!(!after.to_string().contains("fixture<&>pass"));
+    *camera.version_info.lock().unwrap() = Some("<body><VersionInfo><name>E1 Outdoor Pro</name><hardwareVersion>IPC_560SD88MPW</hardwareVersion><firmwareVersion>unlisted-build</firmwareVersion><serialNumber>FIXTURE-SERIAL</serialNumber></VersionInfo></body>".into());
     let accounts = url("/cameras/garage/users");
     let listed = response(&client, &accounts, PRIMARY, None).await;
     assert_eq!(listed.0, 200);
@@ -1748,6 +1749,17 @@ async fn single_psk_enrollment_and_interrupted_rotation_recover_after_restart() 
             .0,
         401
     );
+    let mut rejected_add = add.clone();
+    rejected_add["id"] = json!(Uuid::new_v4());
+    camera.reject_read_command.store(59, Ordering::SeqCst);
+    for _ in 0..2 {
+        let (http, error) = response(&client, &accounts, PRIMARY, Some(rejected_add.clone())).await;
+        assert_eq!(http, 422);
+        assert_eq!(error["errorKey"], "API_CAMERA_ACCOUNT_REJECTED");
+        assert_eq!(error["cameraStatus"], 405);
+        // Replaying a rejected operation must not make a second write even if the camera is now ready.
+        camera.reject_read_command.store(0, Ordering::SeqCst);
+    }
     for name in ["admin", "ADMIN", "absent"] {
         let mut invalid = remove.clone();
         invalid["username"] = json!(name);

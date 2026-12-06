@@ -175,7 +175,7 @@ impl Camera {
                 }
                 cfb_mode::Decryptor::<Aes128>::new((&key).into(), IV.into())
                     .decrypt(&mut body[offset..]);
-                if command == 59 {
+                if command == 59 && self.reject_read_command.load(Ordering::SeqCst) != 59 {
                     let raw = roxmltree::Document::parse(std::str::from_utf8(&body[offset..])?)?;
                     let mut changed = 0;
                     for user in raw.descendants().filter(|u| u.has_tag_name("User")) {

@@ -61,7 +61,7 @@ pub(super) async fn list(
     )
     .await
     {
-        Ok(Ok((users, supported))) => {
+        Ok(Ok(users)) => {
             let blocked = if api.vault.is_none() {
                 Some("vault")
             } else if !ready {
@@ -71,8 +71,6 @@ pub(super) async fn list(
                 .any(|user| user.bridge_login && user.administrator)
             {
                 Some("administrator")
-            } else if !supported {
-                Some("firmware")
             } else {
                 None
             };
@@ -254,6 +252,17 @@ async fn edit(
         }
     };
     match timeout(Duration::from_secs(55), change).await {
+        Ok(Ok(Status::CameraRejected(code))) => {
+            let mut report = api.hub().diagnostics.error(
+                "api::users::edit",
+                "API_CAMERA_ACCOUNT_REJECTED",
+                Some(correlation.0.clone()),
+                json!({"cameraId":id, "command":59, "cameraStatus":code, "httpStatus":422}),
+                None,
+            );
+            report["cameraStatus"] = json!(code);
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response()
+        }
         Ok(Ok(status)) => progress(status, None, &correlation),
         _ if vault.user_write_pending(stable, &edit) => {
             progress(Status::RecoveryRequired, None, &correlation)

@@ -189,7 +189,7 @@ Time lapse supports JPEG or MP4, main or sub stream, and an optional overwrite s
 
 ## Camera accounts
 
-`GET /api/cameras/{id}/users` returns local camera usernames, administrator flags, the account used by the bridge, and whether password changes are available. The contract lists native endpoints in `userCameras`. Password changes require a verified device password protocol and a credential vault.
+`GET /api/cameras/{id}/users` returns local camera usernames, administrator flags, the account used by the bridge, and whether password changes are available. The contract lists native endpoints in `userCameras`. Account changes require an administrator camera login and a ready credential vault. The bridge tries the native account command across firmware versions and verifies the result. A definite device rejection includes the numeric `cameraStatus` in the error response.
 
 `POST /api/cameras/{id}/users/password` accepts a version-4 UUID in `id`, `username`, `password` and `confirmation: true`. If the list returns `requiresUid: true`, include the printed `uid`. The bridge verifies identity before writing and verifies the new login afterward. A change to its own account uses the rotation journal. Restart the bridge when the response reports `restart-required`. Keep the credential vault when restarting.
 
