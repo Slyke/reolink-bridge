@@ -896,6 +896,7 @@ async fn check_ptz(
     .await;
     assert_eq!(replaced["verified"], true, "{replaced}");
     assert_eq!(replaced["result"]["position"]["pan"], 725);
+    check_timed_preset_returns(http, address, ws, camera).await;
     let (_, removed) = http_ptz(
         http,
         address,
@@ -1012,6 +1013,97 @@ async fn check_ptz(
             .collect::<Vec<_>>(),
         ["Left", "Stop"]
     );
+}
+
+async fn check_timed_preset_returns(
+    http: &reqwest::Client,
+    address: SocketAddr,
+    ws: &mut Ws,
+    camera: &baichuan::Camera,
+) {
+    let start = camera.motions.lock().unwrap().len();
+    let recalls = || {
+        camera.motions.lock().unwrap()[start..]
+            .iter()
+            .filter(|(op, _)| op == "toPos")
+            .map(|(_, id)| id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let send = |id, action| http_ptz(http, address, "lab", id, action);
+
+    let (status, invalid) = send(
+        "target-only",
+        json!({"op":"goto_preset","preset_id":3,"returnTo":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    let (status, unknown) = send(
+        "unknown-return",
+        json!({"op":"goto_preset","preset_id":3,"returnAfter":1,"returnTo":2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert!(recalls().is_empty());
+
+    let action = json!({"op":"goto_preset","preset_id":3,"returnAfter":1});
+    let started = tokio::time::Instant::now();
+    let (status, first) = send("return-first", action.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first["result"],
+        json!({"action":"goto_preset","preset_id":3,"returnAfter":1,"returnTo":1})
+    );
+    assert_eq!(recalls(), [3]);
+    let (status, _) = send("status-during-return", json!({"op":"status"})).await;
+    assert_eq!(status, StatusCode::OK);
+    until(|| recalls().len() >= 2).await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(recalls(), [3, 1]);
+
+    // A named default can be later in the camera list. An explicit ID takes priority.
+    camera
+        .saved_presets
+        .lock()
+        .unwrap()
+        .insert(3, "dEfAuLt".into());
+    let (status, named) = send(
+        "return-default",
+        json!({"op":"goto_preset","preset_id":1,"returnAfter":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{named}");
+    assert_eq!(named["result"]["returnTo"], 3);
+    until(|| recalls().len() >= 4).await;
+    let (status, explicit) = send(
+        "return-explicit",
+        json!({"op":"goto_preset","preset_id":3,"returnAfter":0,"returnTo":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{explicit}");
+    assert_eq!(explicit["result"]["returnTo"], 1);
+    until(|| recalls().len() >= 6).await;
+    assert_eq!(recalls(), [3, 1, 1, 3, 3, 1]);
+
+    let timed = json!({"op":"goto_preset","preset_id":3,"returnAfter":2,"returnTo":1});
+    for (id, command) in [
+        ("older-timer", timed.clone()),
+        ("newer-timer", timed.clone()),
+        ("plain-recall", json!({"op":"goto_preset","preset_id":1})),
+        ("timer-before-stop", timed),
+        ("cancel-return", json!({"op":"stop"})),
+    ] {
+        let (status, reply) = send(id, command).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let replay = request(
+        ws,
+        json!({"op":"control","id":"return-first","camera_id":"lab",
+        "command":{"setting":"ptz","action":action}}),
+    )
+    .await;
+    assert_eq!(replay["result"], first["result"]);
+    sleep(Duration::from_millis(2200)).await;
+    assert_eq!(recalls(), [3, 1, 1, 3, 3, 1, 3, 3, 1, 3]);
 }
 
 async fn http_ptz(

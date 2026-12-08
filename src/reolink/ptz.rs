@@ -28,6 +28,10 @@ pub enum Action {
     ListPresets,
     GotoPreset {
         preset_id: u32,
+        #[serde(rename = "returnAfter")]
+        return_after: Option<u32>,
+        #[serde(rename = "returnTo")]
+        return_to: Option<u32>,
     },
     DeletePreset {
         preset_id: u8,
@@ -57,6 +61,14 @@ impl Action {
                 speed.is_none_or(|value| (1..=MAX_SPEED).contains(&value)),
                 "PTZ speed must be 1–{MAX_SPEED}"
             );
+        }
+        if let Self::GotoPreset {
+            return_to: Some(_),
+            return_after,
+            ..
+        } = self
+        {
+            anyhow::ensure!(return_after.is_some(), "returnTo requires returnAfter");
         }
         if let Self::SavePreset { name, .. } = self {
             anyhow::ensure!(
@@ -341,6 +353,7 @@ pub struct Outcome {
     pub result: Value,
     pub verified: bool,
     pub status: Option<Value>,
+    pub preset_return: Option<(Instant, u32)>,
 }
 
 pub async fn apply(
@@ -439,6 +452,7 @@ async fn execute(
         result,
         verified,
         status: None,
+        preset_return: None,
     };
     match action {
         Action::Stop => {
@@ -455,6 +469,7 @@ async fn execute(
                 result: status.clone(),
                 verified: true,
                 status: Some(status),
+                preset_return: None,
             })
         }
         Action::ListPresets => {
@@ -527,7 +542,11 @@ async fn execute(
                 removed,
             ))
         }
-        Action::GotoPreset { preset_id } => {
+        Action::GotoPreset {
+            preset_id,
+            return_after,
+            return_to,
+        } => {
             let presets = read_presets(session, channel)
                 .await
                 .map_err(|error| ("PTZ_PRESET_LOOKUP_FAILED", error))?;
@@ -537,6 +556,24 @@ async fn execute(
                     anyhow!("preset ID is not present on the camera"),
                 ));
             }
+            let return_plan = if let Some(seconds) = return_after {
+                let target = match return_to {
+                    Some(id) => presets.iter().find(|preset| preset.id == *id),
+                    None => presets
+                        .iter()
+                        .find(|preset| preset.name.eq_ignore_ascii_case("default"))
+                        .or_else(|| presets.first()),
+                }
+                .ok_or_else(|| {
+                    (
+                        "PTZ_PRESET_UNKNOWN",
+                        anyhow!("return preset is not present on the camera"),
+                    )
+                })?;
+                Some((*seconds, target.id))
+            } else {
+                None
+            };
             let xml = format!(
                 r#"<body><PtzPreset version="1.1"><channelId>{channel}</channelId><presetList><preset><id>{preset_id}</id><command>toPos</command></preset></presetList></PtzPreset></body>"#
             );
@@ -544,10 +581,14 @@ async fn execute(
                 .command(19, Some(channel), &xml)
                 .await
                 .map_err(|error| ("PTZ_PRESET_MOVE_FAILED", error))?;
-            Ok(result(
-                json!({"action":"goto_preset","preset_id":preset_id}),
-                false,
-            ))
+            let mut outcome = result(json!({"action":"goto_preset","preset_id":preset_id}), false);
+            if let Some((seconds, id)) = return_plan {
+                outcome.preset_return =
+                    Some((Instant::now() + Duration::from_secs(u64::from(seconds)), id));
+                outcome.result["returnAfter"] = json!(seconds);
+                outcome.result["returnTo"] = json!(id);
+            }
+            Ok(outcome)
         }
         Action::SetZoom { position } => {
             let current = read_zoom(session, channel)
@@ -582,6 +623,7 @@ async fn execute(
                 result: json!({"action":"set_zoom","requested":position,"zoom":observed}),
                 verified: observed.is_some_and(|zoom| zoom.position == *position),
                 status: state,
+                preset_return: None,
             })
         }
         Action::Move { .. } => unreachable!(),
@@ -706,6 +748,7 @@ async fn timed_move(
         }),
         verified: false,
         status: None,
+        preset_return: None,
     })
 }
 

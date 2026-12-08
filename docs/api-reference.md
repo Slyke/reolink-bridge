@@ -755,7 +755,7 @@ Spotlight duration is 1–180 seconds (default 60). For automatic lighting, choo
 
 ### Pan, tilt and zoom
 
-For each action below, the bridge command is `{"setting":"ptz","action":...}`. The WUI accepts the same action at its PTZ endpoint. The response columns show the bridge’s `result` and `verified` fields.
+For each action below, the bridge command is `{"setting":"ptz","action":...}`. The WUI accepts the basic PTZ actions at its PTZ endpoint. The response columns show the bridge’s `result` and `verified` fields.
 
 | Request `action` | Example `result` | `verified` |
 | --- | --- | --- |
@@ -765,8 +765,11 @@ For each action below, the bridge command is `{"setting":"ptz","action":...}`. T
 | `{"op":"list_presets"}` | `{"presets":[{"id":1,"name":"Door"}]}` | `true` |
 | `{"op":"save_preset","preset_id":1,"name":"Door","replace":true}` | `{"action":"save_preset","preset_id":1,"presets":[{"id":1,"name":"Door"}]}` | `true` |
 | `{"op":"goto_preset","preset_id":1}` | `{"action":"goto_preset","preset_id":1}` | `false` |
+| `{"op":"goto_preset","preset_id":2,"returnAfter":60}` | `{"action":"goto_preset","preset_id":2,"returnAfter":60,"returnTo":1}` | `false` |
 | `{"op":"delete_preset","preset_id":1}` | `{"action":"delete_preset","preset_id":1,"presets":[]}` | `true` |
 | `{"op":"set_zoom","position":12}` | `{"action":"set_zoom","requested":12,"zoom":{"position":12,"range":{"min":0,"max":27}}}` | `true` |
+
+A timed bridge recall accepts `returnAfter` in whole seconds and an optional preset ID in `returnTo`. The example resolves to preset 1. Omitting `returnAfter` requests a single recall. See the [preset selection and cancellation rules](./controls.md#ptz-actions).
 
 `move` accepts `left`, `right`, `up`, `down`, `left_up`, `left_down`, `right_up`, `right_down`, `zoom_in` and `zoom_out` when advertised. Duration is 50–3000 ms. Optional speed is 1–64 on variable-speed cameras. Saving and deleting use slots 0–255. Bridge preset recall accepts a camera-reported ID from `list_presets`. The WUI accepts slots 0–255 for all preset actions. `set_zoom` uses the camera’s reported range. A movement acknowledgement can have `ok: true` and `verified: false`. For fresh position data send `status`.
 

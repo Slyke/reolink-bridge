@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
-    time::{Instant, interval, sleep},
+    time::{Instant, interval, sleep, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -49,6 +49,20 @@ struct Command {
     correlation_id: String,
     expires: Instant,
     cancel_move: CancellationToken,
+}
+
+struct PresetReturn {
+    deadline: Instant,
+    preset_id: u32,
+    cancel_move: CancellationToken,
+    correlation_id: String,
+}
+
+impl PresetReturn {
+    async fn due(pending: &mut Option<Self>) -> Option<Self> {
+        sleep_until(pending.as_ref()?.deadline).await;
+        pending.take()
+    }
 }
 
 impl ControlHandle {
@@ -456,11 +470,27 @@ impl CameraTask {
         let mut renew = interval(Duration::from_secs(crate::spotlight::RENEW_SECONDS));
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut renewal_failed = false;
+        let mut preset_return = None;
         loop {
             let Some(request) = (tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => None,
-                Some(command) = stops.recv() => Some(command),
+                Some(command) = stops.recv() => {
+                    preset_return = None;
+                    Some(command)
+                }
+                Some(due) = PresetReturn::due(&mut preset_return) => {
+                    let action = ptz::Action::GotoPreset {
+                        preset_id: due.preset_id,
+                        return_after: None,
+                        return_to: None,
+                    };
+                    if let Err((key, error)) = self.apply_ptz(capabilities, &action, &due.cancel_move).await {
+                        self.hub.diagnostics.error("camera::ptz_return", key, Some(due.correlation_id),
+                            json!({"cameraId":self.config.id,"presetId":due.preset_id}), Some(error));
+                    }
+                    continue;
+                }
                 _ = renew.tick() => {
                     let hardware = self.hub.identity(&self.config.id);
                     if let (Some(device), Some(hardware)) = (&self.baichuan, hardware)
@@ -506,7 +536,9 @@ impl CameraTask {
                 continue;
             }
             if let Some(action) = request.control.ptz_action() {
-                let reply = self.ptz_control(&request, capabilities, action).await;
+                let reply = self
+                    .ptz_control(&request, capabilities, action, &mut preset_return)
+                    .await;
                 if action.moves_camera()
                     && let Some(id) = request.replay_id
                 {
@@ -604,34 +636,30 @@ impl CameraTask {
         request: &Command,
         capabilities: &SyncMutex<ptz::Capabilities>,
         action: &ptz::Action,
+        preset_return: &mut Option<PresetReturn>,
     ) -> Value {
-        let outcome = async {
-            let device = self.baichuan.as_ref().ok_or_else(|| {
-                (
-                    "PTZ_TRANSPORT_DISABLED",
-                    anyhow!("Baichuan is disabled for this camera"),
-                )
-            })?;
-            // PTZ runs in the same per-camera command worker. Read-only discovery
-            // uses an independent session, so a slow probe cannot delay Stop.
-            if self.stop.is_cancelled() || Instant::now() > request.expires {
-                return Err((
-                    "PTZ_REQUEST_EXPIRED",
-                    anyhow!("PTZ command expired before execution"),
-                ));
-            }
-            if action.moves_camera() && request.cancel_move.is_cancelled() {
-                return Err((
-                    "PTZ_QUEUED_MOVE_CANCELLED",
-                    anyhow!("PTZ command was cancelled before execution"),
-                ));
-            }
-            let selected = capabilities.lock().unwrap().clone();
-            ptz::apply(device, &selected, action, &self.stop, &request.cancel_move).await
-        }
-        .await;
+        let outcome = if self.stop.is_cancelled() || Instant::now() > request.expires {
+            Err((
+                "PTZ_REQUEST_EXPIRED",
+                anyhow!("PTZ command expired before execution"),
+            ))
+        } else {
+            self.apply_ptz(capabilities, action, &request.cancel_move)
+                .await
+        };
         match outcome {
             Ok(outcome) => {
+                if action.moves_camera() {
+                    *preset_return =
+                        outcome
+                            .preset_return
+                            .map(|(deadline, preset_id)| PresetReturn {
+                                deadline,
+                                preset_id,
+                                cancel_move: request.cancel_move.clone(),
+                                correlation_id: request.correlation_id.clone(),
+                            });
+                }
                 if let Some(status) = outcome.status {
                     self.hub
                         .section(&self.config.id, "state/ptz", "position", status);
@@ -647,6 +675,29 @@ impl CameraTask {
                 Some(error),
             ),
         }
+    }
+
+    async fn apply_ptz(
+        &self,
+        capabilities: &SyncMutex<ptz::Capabilities>,
+        action: &ptz::Action,
+        cancel_move: &CancellationToken,
+    ) -> std::result::Result<ptz::Outcome, ptz::Failure> {
+        let device = self.baichuan.as_ref().ok_or_else(|| {
+            (
+                "PTZ_TRANSPORT_DISABLED",
+                anyhow!("Baichuan is disabled for this camera"),
+            )
+        })?;
+        if action.moves_camera() && cancel_move.is_cancelled() {
+            return Err((
+                "PTZ_QUEUED_MOVE_CANCELLED",
+                anyhow!("PTZ command was cancelled before execution"),
+            ));
+        }
+        // Read-only discovery uses an independent session so it cannot delay Stop.
+        let selected = capabilities.lock().unwrap().clone();
+        ptz::apply(device, &selected, action, &self.stop, cancel_move).await
     }
 
     async fn metadata(&self) {

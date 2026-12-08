@@ -61,7 +61,12 @@ The following examples are the value of the `action` object inside `{"setting":"
 | Save preset | `{"op":"save_preset","preset_id":1,"name":"Door"}` | Save the current position to a numbered slot on a camera advertising `save_presets`. Use `"replace":true` to replace an occupied slot. The bridge reads the saved list back. |
 | Delete preset | `{"op":"delete_preset","preset_id":1}` | Remove a slot on a camera advertising `delete_presets`. The bridge checks that the slot disappeared from the camera’s list. |
 | Recall preset | `{"op":"goto_preset","preset_id":1}` | Use an ID returned by `list_presets` |
+| Recall temporarily | `{"op":"goto_preset","preset_id":2,"returnAfter":60,"returnTo":1}` | Recall preset 2 now and preset 1 after 60 seconds |
 | Absolute zoom | `{"op":"set_zoom","position":12}` | Use an integer inside the camera's current `zoom_range` |
+
+`returnAfter` is an optional whole number of seconds. The timer starts when the camera acknowledges the recall. Zero requests an immediate return. If you omit `returnTo`, the bridge uses the first available preset named `Default` (case-insensitive), or the first usable preset in `list_presets` order. Both IDs must exist when the command runs. The reply includes the delay and the resolved return ID.
+
+Each camera has one pending return. A successful new recall, directional move, or zoom replaces or clears it. Stop also clears it. Replaying the same command ID preserves the original deadline. Pending timers end when the bridge stops.
 
 A directional move starts the motor and the bridge sends Stop after `duration_ms`, from 50 to 3000 ms. Movement depends on camera speed and command latency. `speed` sets the motor speed from 1 to 64 on cameras that advertise variable speed. Omit it to use the camera default. Pan and tilt positions are read back in native device units. To return to a known view, recall a preset previously saved on the camera. [Reolink PTZ reference](https://github.com/reolink/reolink-cli/blob/main/skills/reolink-cli/references/ptz.md)
 
