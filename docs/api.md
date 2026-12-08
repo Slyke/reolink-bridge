@@ -74,6 +74,8 @@ Set `api.previews.cameras.<cameraId>.intervalMs` for each camera you want polled
 
 `GET /api/cameras/{id}/preview` reads the latest successful frame from the cache. Use `HEAD` for just the headers or send the previous quoted `ETag` as `If-None-Match` to get a body only when the JPEG changes. `X-Preview-Captured-At` records when the bridge received the image. Use `GET .../preview?refresh=true` to request a fresh capture. The bridge joins overlapping captures for the same camera and returns `503` while the cache is cold or a requested refresh fails.
 
+Add a URL-encoded `resize` JSON object such as `{"width":640,"height":360}` or `{"scale":0.5}`. A fresh sized request selects a native camera stream before transferring the image. The five-second default background interval and full-resolution preview are independent of that request. [Preview query options and example](./api-reference.md#get-apicamerascamerapreview)
+
 The cache defaults to memory. To reload the last JPEG after restart, add the following under `api.previews`. Use a private Valkey endpoint and a distinct key prefix for each bridge deployment.
 
 ```json5

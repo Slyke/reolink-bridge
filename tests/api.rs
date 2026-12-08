@@ -248,15 +248,21 @@ async fn discovered(client: &Client, url: &str) -> Value {
 #[ignore = "requires Mosquitto on PATH; BRIDGE_TEST_VALKEY_URL enables the Valkey run"]
 async fn background_previews_are_authenticated_and_wait_for_each_image() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut image = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut image).encode(
-        &[91; 48],
-        4,
-        4,
-        image::ExtendedColorType::Rgb8,
-    )?;
+    let jpeg = |width: u32, height: u32, value: u8| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode(
+            &vec![value; (width * height * 3) as usize],
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        Ok(bytes)
+    };
+    let image = jpeg(1920, 1080, 91)?;
+    let sub = jpeg(640, 360, 37)?;
     let camera = Arc::new(baichuan::Camera {
         jpeg: Some(image.clone()),
+        sub_jpeg: Some(sub.clone()),
         snapshot_delay: Duration::from_millis(175),
         ..Default::default()
     });
@@ -393,6 +399,86 @@ async fn background_previews_are_authenticated_and_wait_for_each_image() -> Resu
         .error_for_status()?;
     assert_eq!(manual.headers()["etag"], tag);
     assert_eq!(manual.bytes().await?.as_ref(), image.as_slice());
+
+    let sized_url = |refresh: bool, size: Value| -> Result<url::Url> {
+        let mut url = url::Url::parse(&preview)?;
+        url.query_pairs_mut()
+            .append_pair("refresh", if refresh { "true" } else { "false" })
+            .append_pair("resize", &size.to_string());
+        Ok(url)
+    };
+    let native = sized_url(true, json!({"width":640,"height":360}))?;
+    let small = client
+        .get(native.clone())
+        .bearer_auth(PRIMARY)
+        .send()
+        .await?
+        .error_for_status()?;
+    let sub_tag = small.headers()["etag"].clone();
+    assert_ne!(sub_tag, tag);
+    assert_eq!(small.bytes().await?.as_ref(), sub.as_slice());
+    let revalidated = client
+        .get(native)
+        .bearer_auth(PRIMARY)
+        .header("if-none-match", sub_tag)
+        .send()
+        .await?;
+    assert_eq!(revalidated.status(), 304);
+    assert_eq!(
+        client
+            .get(&preview)
+            .bearer_auth(PRIMARY)
+            .send()
+            .await?
+            .bytes()
+            .await?
+            .as_ref(),
+        image.as_slice()
+    );
+
+    for (fresh, size, expected) in [
+        (true, json!({"scale":0.25}), (480, 270)),
+        (false, json!({"height":90}), (160, 90)),
+        (true, json!({"width":640.0}), (640, 360)),
+        (true, json!({"width":1280,"height":720}), (1280, 720)),
+        (
+            true,
+            json!({"width":320,"height":240,"keepAspectRatio":false}),
+            (320, 240),
+        ),
+    ] {
+        let bytes = client
+            .get(sized_url(fresh, size)?)
+            .bearer_auth(PRIMARY)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let actual =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+                .into_dimensions()?;
+        assert_eq!(actual, expected);
+    }
+    for size in [
+        json!({}),
+        json!({"width":null}),
+        json!({"scale":1,"width":10}),
+        json!({"width":8193}),
+        json!({"height":0.5}),
+        json!({"scale":100}),
+    ] {
+        let invalid = client
+            .get(sized_url(true, size)?)
+            .bearer_auth(PRIMARY)
+            .send()
+            .await?;
+        assert_eq!(invalid.status(), 400);
+        assert_eq!(
+            serde_json::from_str::<Value>(&invalid.text().await?)?["errorKey"],
+            "API_PREVIEW_SIZE_INVALID"
+        );
+    }
 
     camera.reject_snapshots.store(true, Ordering::SeqCst);
     bridge.kill().await?;

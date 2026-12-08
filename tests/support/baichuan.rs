@@ -46,6 +46,7 @@ pub struct Camera {
     pub live_qualities: Mutex<Vec<(u8, u16)>>,
     pub fail_next_stop: AtomicBool,
     pub jpeg: Option<Vec<u8>>,
+    pub sub_jpeg: Option<Vec<u8>>,
     pub snapshot_requests: Mutex<Vec<tokio::time::Instant>>,
     pub snapshot_delay: std::time::Duration,
     pub reject_snapshots: AtomicBool,
@@ -337,7 +338,8 @@ impl Camera {
                         .unwrap()
                         .push(tokio::time::Instant::now());
                     tokio::time::sleep(self.snapshot_delay).await;
-                    self.jpeg.as_deref().unwrap()
+                    self.snapshot(std::str::from_utf8(&body[offset..])?)?
+                        .unwrap()
                 };
                 for chunk in binary.chunks(if command == 327 { 67 } else { 64 * 1024 }) {
                     let mut extension = format!(
@@ -358,6 +360,16 @@ impl Camera {
                     socket.write_all(&payload).await?;
                 }
             }
+        }
+    }
+
+    fn snapshot(&self, body: &str) -> Result<Option<&[u8]>> {
+        let doc = roxmltree::Document::parse(body)?;
+        ensure!(field(&doc, "channelId") == Some("0"));
+        match field(&doc, "streamType") {
+            Some("main") => Ok(self.jpeg.as_deref()),
+            Some("sub") => Ok(self.sub_jpeg.as_deref()),
+            _ => anyhow::bail!("unexpected snapshot stream"),
         }
     }
 
@@ -626,12 +638,9 @@ impl Camera {
                 String::new()
             }
             109 => {
-                let Some(jpeg) = self.jpeg.as_ref().filter(|_| !self.reject_snapshots.load(Ordering::SeqCst)) else {
+                let Some(jpeg) = self.snapshot(body)?.filter(|_| !self.reject_snapshots.load(Ordering::SeqCst)) else {
                     return Ok((405, String::new()));
                 };
-                let doc = roxmltree::Document::parse(body)?;
-                ensure!(field(&doc, "channelId") == Some("0"));
-                ensure!(field(&doc, "streamType") == Some("main"));
                 format!("<body><Snap><channelId>0</channelId><pictureSize>{}</pictureSize></Snap></body>", jpeg.len())
             }
             199 => {

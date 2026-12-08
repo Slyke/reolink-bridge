@@ -34,7 +34,7 @@ pub async fn capture(
         .try_acquire_owned()
         .map_err(|error| ("SNAPSHOT_CAPTURE_BUSY", error.into()))?;
     let (jpeg, captured_at) = device
-        .capture_jpeg()
+        .capture_jpeg(crate::reolink::wire::LiveStream::Main)
         .await
         .map_err(|error| ("SNAPSHOT_CAPTURE_FAILED", error))?;
 

@@ -200,6 +200,7 @@
   "reolink-bridge-API_MEDIA_BUSY": "No private relay slots are available.",
   "reolink-bridge-API_MEDIA_STREAM_ENDED": "The upstream video stream ended before its lease expired.",
   "reolink-bridge-API_MEDIA_START_FAILED": "The private relay could not start.",
+  "reolink-bridge-API_PREVIEW_SIZE_INVALID": "The preview size must specify a valid scale or dimensions within the supported image limits.",
   "reolink-bridge-API_PREVIEW_UNAVAILABLE": "The camera preview is unavailable.",
   "reolink-bridge-API_ENROLLMENT_DISABLED": "Enrollment is disabled.",
   "reolink-bridge-API_CAMERA_ACCOUNT_REJECTED": "The camera account request was rejected. Check the current accounts, role and device identity.",

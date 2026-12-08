@@ -1195,6 +1195,17 @@ Content-Type: application/json
 
 The default read returns the latest cached JPEG. Add `refresh=true` to request a fresh capture. Reuse the quoted `ETag` as `If-None-Match` for a bodyless `304`. A cold cache or failed refresh can return `503`.
 
+Pass a URL-encoded `resize` JSON object to request an output size. Use `width`, `height`, both, or a positive `scale` relative to the main image. Dimensions preserve aspect ratio by default. Set `keepAspectRatio` to `false` to set each axis independently. The maximum is 8192 pixels per edge and 33,554,432 pixels total. Invalid requests return HTTP 400.
+
+For a fresh capture the bridge reads the camera’s encoder sizes and requests its native substream when it covers the output at the main stream’s aspect ratio. Otherwise it requests the main stream. Exact native-size JPEGs pass through directly. The bridge resizes other outputs to the requested dimensions. Cached reads and `HEAD` use available frames. The configured background interval still applies.
+
+```sh
+curl -G 'https://bridge.example.net/api/cameras/garage/preview' \
+  -H "Authorization: Bearer $CAMERA_BRIDGE_WS_TOKEN" \
+  --data-urlencode 'refresh=true' \
+  --data-urlencode 'resize={"width":640,"height":360}' -o garage.jpg
+```
+
 ```http
 GET /api/cameras/front-door/preview?refresh=true HTTP/1.1
 

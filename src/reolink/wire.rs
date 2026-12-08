@@ -97,11 +97,23 @@ pub struct Packet {
 }
 
 impl Device {
-    pub async fn capture_jpeg(&self) -> Result<(Vec<u8>, DateTime<Utc>)> {
+    pub async fn capture_jpeg(&self, stream: LiveStream) -> Result<(Vec<u8>, DateTime<Utc>)> {
         self.read_retries
             .read("snapshot", || async {
                 let mut session = self.connect().await?;
-                let jpeg = session.snapshot_jpeg(self.channel).await?;
+                let jpeg = match session.snapshot_jpeg(self.channel, stream).await {
+                    Err(error)
+                        if stream == LiveStream::Sub
+                            && error
+                                .downcast_ref::<Rejected>()
+                                .is_some_and(|e| matches!(e.status(), 400 | 404 | 405 | 501)) =>
+                    {
+                        session
+                            .snapshot_jpeg(self.channel, LiveStream::Main)
+                            .await?
+                    }
+                    result => result?,
+                };
                 let captured_at = Utc::now();
                 session.logout().await;
                 Ok((jpeg, captured_at))
@@ -300,11 +312,12 @@ impl Session {
             .await
     }
 
-    pub async fn snapshot_jpeg(&mut self, channel: u8) -> Result<Vec<u8>> {
+    async fn snapshot_jpeg(&mut self, channel: u8, stream: LiveStream) -> Result<Vec<u8>> {
         let extension =
             format!(r#"<Extension version="1.1"><channelId>{channel}</channelId></Extension>"#);
         let request = format!(
-            r#"<body><Snap version="1.1"><channelId>{channel}</channelId><logicChannel>0</logicChannel><time>0</time><fullFrame>0</fullFrame><streamType>main</streamType></Snap></body>"#
+            r#"<body><Snap version="1.1"><channelId>{channel}</channelId><logicChannel>0</logicChannel><time>0</time><fullFrame>0</fullFrame><streamType>{}</streamType></Snap></body>"#,
+            stream.id()
         );
         let deadline = tokio::time::Instant::now() + SNAPSHOT_TIMEOUT;
         let mut packet = self

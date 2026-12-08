@@ -79,14 +79,48 @@ fn items(node: Node<'_, '_>, tag: &str) -> Vec<u32> {
         .filter(|v| *v > 0)
         .collect()
 }
-fn parse(current: &str, tables: &str, channel: u8) -> Result<Encoding> {
-    let current = xml::document(current)?;
-    let root = xml::find(current.root_element(), "Compression")
+fn compression<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    channel: u8,
+) -> Result<Node<'a, 'input>> {
+    let root = xml::find(doc.root_element(), "Compression")
         .ok_or_else(|| anyhow::anyhow!("missing encoder settings"))?;
     ensure!(
         number(root, "channelId").is_none_or(|v| v == u32::from(channel)),
         "encoder channel mismatch"
     );
+    Ok(root)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotSizes {
+    pub main: (u32, u32),
+    pub sub: Option<(u32, u32)>,
+}
+
+pub(super) async fn snapshot_sizes(device: &Device) -> Result<SnapshotSizes> {
+    let mut session = device.connect().await?;
+    let reply = session.command(56, Some(device.channel), "").await;
+    session.logout().await;
+    let raw = reply?;
+    let doc = xml::document(&raw)?;
+    let root = compression(&doc, device.channel)?;
+    let dimensions = |stream: Stream| {
+        let node = xml::child(root, stream.element())?;
+        Some((
+            number(node, "width").filter(|v| *v > 0)?,
+            number(node, "height").filter(|v| *v > 0)?,
+        ))
+    };
+    Ok(SnapshotSizes {
+        main: dimensions(Stream::Main).context("missing main snapshot dimensions")?,
+        sub: dimensions(Stream::Sub),
+    })
+}
+
+fn parse(current: &str, tables: &str, channel: u8) -> Result<Encoding> {
+    let current = xml::document(current)?;
+    let root = compression(&current, channel)?;
     let tables = xml::document(tables)?;
     let mut profiles = Vec::new();
     for stream in [Stream::Main, Stream::Sub, Stream::Third] {

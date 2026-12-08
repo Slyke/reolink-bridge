@@ -1,3 +1,5 @@
+mod resize;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -26,8 +28,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{Api, error};
-use crate::{diagnostics::Diagnostics, http::CorrelationId, hub::Hub, reolink::wire::Device};
+use super::{
+    Api,
+    encoding::{self, SnapshotSizes},
+    error,
+};
+use crate::{
+    diagnostics::Diagnostics,
+    http::CorrelationId,
+    hub::Hub,
+    reolink::wire::{Device, LiveStream},
+};
+use resize::{Resize, ResizeError};
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(35);
 const CACHE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -131,6 +143,8 @@ pub(super) fn prepare(
                     slots: slots.clone(),
                     stop: stop.clone(),
                     state: watch::channel(StateOfPreview::default()).0,
+                    sub_state: watch::channel(StateOfPreview::default()).0,
+                    native_sizes: Mutex::new(None),
                     in_flight: Mutex::new(()),
                 }),
             ))
@@ -160,11 +174,15 @@ impl Frame {
         {
             return None;
         }
-        Some(Self {
+        Some(Self::from_jpeg(jpeg, captured_at))
+    }
+
+    fn from_jpeg(jpeg: Vec<u8>, captured_at: DateTime<Utc>) -> Self {
+        Self {
             etag: format!("\"{:x}\"", Sha256::digest(&jpeg)),
             jpeg: Bytes::from(jpeg),
             captured_at,
-        })
+        }
     }
 }
 
@@ -178,6 +196,12 @@ struct StateOfPreview {
     frame: Option<Frame>,
 }
 
+struct CachedSizes {
+    identity: Option<String>,
+    checked_at: Instant,
+    sizes: Option<SnapshotSizes>,
+}
+
 pub(super) struct Preview {
     device: Device,
     camera_id: String,
@@ -188,10 +212,41 @@ pub(super) struct Preview {
     slots: Arc<Semaphore>,
     stop: CancellationToken,
     state: watch::Sender<StateOfPreview>,
+    sub_state: watch::Sender<StateOfPreview>,
+    native_sizes: Mutex<Option<CachedSizes>>,
     in_flight: Mutex<()>,
 }
 
 impl Preview {
+    fn frames(&self, stream: LiveStream) -> &watch::Sender<StateOfPreview> {
+        if stream == LiveStream::Sub {
+            &self.sub_state
+        } else {
+            &self.state
+        }
+    }
+
+    async fn sizes(&self) -> Option<SnapshotSizes> {
+        let identity = self.hub.get()?.identity(&self.camera_id).map(|v| v.value);
+        let mut cached = self.native_sizes.lock().await;
+        if let Some(entry) = cached.as_ref()
+            && entry.identity == identity
+            && entry.checked_at.elapsed() < Duration::from_secs(120)
+        {
+            return entry.sizes;
+        }
+        let sizes = tokio::select! {
+            _ = self.stop.cancelled() => return None,
+            result = timeout(Duration::from_secs(8), encoding::snapshot_sizes(&self.device)) => result.ok().and_then(Result::ok),
+        };
+        *cached = Some(CachedSizes {
+            identity,
+            checked_at: Instant::now(),
+            sizes,
+        });
+        sizes
+    }
+
     async fn run(self: Arc<Self>, id: String, hub: Arc<Hub>) {
         let mut updates = self.state.subscribe();
         let mut identities = hub.identity_changes.subscribe();
@@ -217,6 +272,10 @@ impl Preview {
                     } else {
                         None
                     };
+                    self.sub_state.send_replace(StateOfPreview {
+                        identity: identity.clone(),
+                        ..StateOfPreview::default()
+                    });
                     self.state.send_modify(|state| {
                         state.identity = identity.clone();
                         state.frame = frame;
@@ -248,19 +307,25 @@ impl Preview {
                 _ = self.stop.cancelled() => return,
                 _ = updates.changed() => {},
                 _ = identities.changed() => {},
-                _ = sleep_until(next) => { self.refresh(previous, None).await; }
+                _ = sleep_until(next) => { self.refresh(LiveStream::Main, previous, None).await; }
             }
         }
     }
 
-    async fn refresh(&self, previous: u64, requested_at: Option<Instant>) -> Option<Frame> {
+    async fn refresh(
+        &self,
+        stream: LiveStream,
+        previous: u64,
+        requested_at: Option<Instant>,
+    ) -> Option<Frame> {
+        let frames = self.frames(stream);
         let _lock = tokio::select! {
             _ = self.stop.cancelled() => return None,
             lock = self.in_flight.lock() => lock,
         };
         let identity = self.hub.get()?.identity(&self.camera_id).map(|v| v.value);
         {
-            let current = self.state.borrow();
+            let current = frames.borrow();
             if current.identity != identity {
                 return None;
             }
@@ -273,7 +338,7 @@ impl Preview {
             _ = self.stop.cancelled() => return None,
             result = timeout(CAPTURE_TIMEOUT, async {
                 let _slot = self.slots.acquire().await?;
-                self.device.capture_jpeg().await
+                self.device.capture_jpeg(stream).await
             }) => {
                 let result = result.map_err(anyhow::Error::from).and_then(|result| result)
                     .and_then(|(jpeg,captured_at)| Frame::new(jpeg,captured_at).ok_or_else(|| anyhow::anyhow!("invalid preview JPEG")));
@@ -292,7 +357,7 @@ impl Preview {
             return None;
         }
         let finished = Instant::now();
-        self.state.send_modify(|state| {
+        frames.send_modify(|state| {
             state.attempt = state.attempt.wrapping_add(1);
             state.started_at = Some(started);
             state.finished_at = Some(finished);
@@ -301,7 +366,9 @@ impl Preview {
                 state.frame = Some(frame.clone());
             }
         });
-        if let (Some(store), Some(frame), Some(stable)) = (&self.store, &frame, identity) {
+        if stream == LiveStream::Main
+            && let (Some(store), Some(frame), Some(stable)) = (&self.store, &frame, identity)
+        {
             let key = format!("{stable}:{}", self.cache_id);
             tokio::select! {
                 _ = self.stop.cancelled() => return None,
@@ -426,6 +493,7 @@ impl Valkey {
 pub(super) struct PreviewQuery {
     #[serde(default)]
     refresh: bool,
+    resize: Option<String>,
 }
 
 pub(super) async fn get(
@@ -446,14 +514,65 @@ pub(super) async fn get(
             &correlation,
         );
     };
-    let frame = if query.refresh && method == Method::GET {
-        let previous = preview.state.borrow().attempt;
-        preview.refresh(previous, Some(Instant::now())).await
+    let invalid_size = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "API_PREVIEW_SIZE_INVALID",
+            &correlation,
+        )
+    };
+    let resize = if let Some(raw) = &query.resize {
+        let Some(size) = Resize::parse(raw) else {
+            return invalid_size();
+        };
+        Some(size)
     } else {
-        let state = preview.state.borrow();
-        (state.identity == api.camera_identity(&id))
-            .then(|| state.frame.clone())
-            .flatten()
+        None
+    };
+    let mut main_size = None;
+    let frame = if query.refresh && method == Method::GET {
+        let requested_at = Instant::now();
+        let mut stream = LiveStream::Main;
+        if let Some(size) = resize
+            && let Some(sizes) = preview.sizes().await
+        {
+            let Some(selected) = size.stream(sizes) else {
+                return invalid_size();
+            };
+            stream = selected;
+            if stream == LiveStream::Sub {
+                main_size = Some(sizes.main);
+            }
+        }
+        let previous = preview.frames(stream).borrow().attempt;
+        preview.refresh(stream, previous, Some(requested_at)).await
+    } else {
+        let identity = api.camera_identity(&id);
+        let cached = |stream| {
+            let state = preview.frames(stream).borrow();
+            (state.identity == identity)
+                .then(|| state.frame.clone())
+                .flatten()
+        };
+        let mut frame = cached(LiveStream::Main);
+        if let Some(size) = resize
+            && let Some(sub) = cached(LiveStream::Sub)
+            && frame
+                .as_ref()
+                .is_none_or(|main| sub.captured_at >= main.captured_at)
+            && let Some(sizes) = preview
+                .native_sizes
+                .lock()
+                .await
+                .as_ref()
+                .filter(|entry| entry.identity == identity)
+                .and_then(|entry| entry.sizes)
+            && size.stream(sizes) == Some(LiveStream::Sub)
+        {
+            main_size = Some(sizes.main);
+            frame = Some(sub);
+        }
+        frame
     };
     let Some(frame) = frame else {
         return error(
@@ -461,6 +580,21 @@ pub(super) async fn get(
             "API_PREVIEW_UNAVAILABLE",
             &correlation,
         );
+    };
+    let frame = if let Some(size) = resize {
+        match size.apply(frame, main_size, &preview.slots).await {
+            Ok(frame) => frame,
+            Err(ResizeError::InvalidSize) => return invalid_size(),
+            Err(ResizeError::Image) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "API_PREVIEW_UNAVAILABLE",
+                    &correlation,
+                );
+            }
+        }
+    } else {
+        frame
     };
     let unchanged = headers
         .get_all("if-none-match")
