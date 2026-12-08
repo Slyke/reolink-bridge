@@ -3,3 +3,4 @@
 /bridge.local.json5
 .env
 .env.*
+!/.env.example

@@ -1,35 +1,19 @@
 # Docker deployment
 
-Build from the `reolink-bridge` repository root with Podman or Docker, Cargo, Git, and `jq`. Save your release settings in a trusted `./local-only/.build.env` file.
+Build the image with Git, Cargo, jq and Podman or Docker. For a new checkout, copy [`.env.example`](../.env.example) to `.env` at the repository root. Set `BUILD_USERNAME` to your registry namespace and `BUILD_VERSION` to the release tag for the version in `Cargo.toml`. Set `BUILD_REGISTRY` for the primary registry and `MIRROR_DOMAIN` for an optional second registry. Authenticate the selected builder to each registry before publishing.
 
 ```bash
-BUILD_USERNAME=your-team
-BUILD_APP_NAME=reolink-bridge
-BUILD_VERSION=v0.1.0
-BUILDER_BIN=podman
-
-# Optional mirror registry and release aliases.
-# MIRROR_DOMAIN=registry.example.com
-# PUSH_TAGS="beta preview"
+export BUILD_VERSION=v0.1.0
+./build.sh --build-only
+./build.sh --verify-only
+./build.sh --push-only
 ```
 
-Authenticate the selected builder to Docker Hub and any configured mirror. Run the script from a clean release checkout.
+Use `--version TAG` to override `BUILD_VERSION` for one command. Command-line options take precedence over the shell, then the selected env file. With automatic file selection, root `.env` overrides existing settings in `local-only/.build.env`. To select another file, use `BUILD_ENV` or pass its path. Pass `-` as the path to use shell settings alone. An optional second argument overrides the mirror for that run, including an empty string to disable it.
 
-```bash
-./build.sh
-```
+The example selects `BUILD_MODE=build-and-push`. Run `./build.sh` to use the configured mode. A checkout with no mode configured defaults to a local build. The script checks the package version and any existing release Git tag, then verifies the image’s revision and version before publishing its image ID. It publishes the release and commit-specific tags plus any space-separated `PUSH_TAGS`. The `latest` alias requires a stable release. After a failed push, the script attempts the remaining tags and returns the first error status. It removes temporary local mirror tags after each push attempt and lists the successfully published tags.
 
-The script checks the Cargo package version and any existing release tag before building. It pushes the version and commit-specific tags to `docker.io/$BUILD_USERNAME/$BUILD_APP_NAME`. Set `PUSH_TAGS` to a space-separated list of additional tags. After verifying a stable release, set `PUSH_TAGS=latest` to promote it. The version must use `MAJOR.MINOR.PATCH` with an optional leading `v` to publish `latest`.
-
-Run `./build.sh --build-only` to inspect and test the commit-tagged image locally. Then run `./build.sh --push-only` from the same revision and with the same build settings to publish that image by its local image ID. Both modes accept the same config path and optional mirror arguments.
-
-Set `MIRROR_DOMAIN` to publish the same tags to a mirror. The script attempts every tag for each configured registry even if a publish step fails. It returns the first failure's exit status after all attempts finish. The script uses the mirror hostname in temporary registry tags and removes each local mirror tag after its push attempt. To select a mirror for one run, pass the hostname after the config path.
-
-```bash
-./build.sh ./local-only/.build.env registry.example.com
-```
-
-Set `BUILDER_BIN` to `docker` or `podman`. The default is `podman`. Set `BUILD_CI_RUN_ID` to identify a CI run.
+Set `BUILD_CI_RUN_ID` to identify a CI run in the build metadata.
 
 The image exposes the build inputs as `APP_BUILD_HASH`, `APP_VERSION`, `APP_BUILD_DATE`, `APP_GIT_SHA`, `APP_GIT_DIRTY`, and `APP_CI_RUN_ID`. Startup logs and both health probes report the version and short build hash.
 
