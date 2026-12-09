@@ -347,6 +347,7 @@ async fn run(
                 control: controller,
                 device,
                 snapshot_slot: snapshot_slot.clone(),
+                snapshot_lock: api.snapshot_lock(&id),
                 snapshot_max_payload_bytes: config.mqtt.snapshot_max_payload_bytes,
             }
         });

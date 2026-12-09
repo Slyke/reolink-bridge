@@ -10,7 +10,7 @@ use image::{
     imageops,
 };
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::reolink::wire::Device;
 
@@ -22,6 +22,7 @@ pub type Failure = (&'static str, anyhow::Error);
 pub async fn capture(
     device: &Device,
     slot: &Arc<Semaphore>,
+    camera_lock: &Mutex<()>,
     budget: usize,
     id: String,
     correlation: String,
@@ -33,10 +34,14 @@ pub async fn capture(
         .clone()
         .try_acquire_owned()
         .map_err(|error| ("SNAPSHOT_CAPTURE_BUSY", error.into()))?;
+    let camera = camera_lock
+        .try_lock()
+        .map_err(|error| ("SNAPSHOT_CAPTURE_BUSY", error.into()))?;
     let (jpeg, captured_at) = device
         .capture_jpeg(crate::reolink::wire::LiveStream::Main)
         .await
         .map_err(|error| ("SNAPSHOT_CAPTURE_FAILED", error))?;
+    drop(camera);
 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;

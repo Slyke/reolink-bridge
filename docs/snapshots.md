@@ -46,7 +46,7 @@ The reply is a non-retained MQTT message. `result.data_base64` contains the comp
 }
 ```
 
-The bridge handles one capture at a time. If a capture is already in progress, the reply has `errorKey: "SNAPSHOT_CAPTURE_BUSY"`. Send another request after the first capture finishes. Duplicate MQTT deliveries can request another capture, so consumers can filter or deduplicate replies using `id`. Use broker ACLs to restrict access to `command/result`, which carries the image. Keep downloaded PNG files under `local-only/`.
+MQTT snapshots share one slot with background preview polls. If that slot or the requested camera is busy, the reply has `errorKey: "SNAPSHOT_CAPTURE_BUSY"`. A fresh HTTP preview can run concurrently on another camera. Send another request after the first capture finishes. Duplicate MQTT deliveries can request another capture, so consumers can filter or deduplicate replies using `id`. Use broker ACLs to restrict access to `command/result`, which carries the image. Keep downloaded PNG files under `local-only/`.
 
 ## Size limits
 

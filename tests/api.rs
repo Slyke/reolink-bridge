@@ -245,6 +245,81 @@ async fn discovered(client: &Client, url: &str) -> Value {
 }
 
 #[tokio::test]
+async fn fresh_preview_can_finish_during_another_cameras_background_capture() -> Result<()> {
+    let mut sub = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(640, 360).write_to(&mut sub, image::ImageFormat::Jpeg)?;
+    let sub = sub.into_inner();
+    let slow = Arc::new(baichuan::Camera {
+        uid: Some("952700FIXTURE0002"),
+        jpeg: Some(sub.clone()),
+        snapshot_delay: Duration::from_secs(4),
+        ..Default::default()
+    });
+    let garage = Arc::new(baichuan::Camera {
+        jpeg: Some(sub.clone()),
+        sub_jpeg: Some(sub.clone()),
+        ..Default::default()
+    });
+    let mut cameras = Vec::new();
+    for (id, camera) in [("slow", slow.clone()), ("garage", garage)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        cameras.push(json!({"id":id,"host":"127.0.0.1","username":"admin","password":baichuan::PASSWORD,
+            "onvifPort":null,"baichuanPort":listener.local_addr()?.port(),"eventTransport":"baichuan"}));
+        tokio::spawn(camera.serve(listener));
+    }
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("bridge.json");
+    let port = free_port()?;
+    let origin = format!("http://127.0.0.1:{port}");
+    std::fs::write(
+        &config,
+        json!({
+            "mqtt":{"url":"mqtt://127.0.0.1:1","baseTopic":"fixture"},
+            "http":{"listen":format!("127.0.0.1:{port}"),"token":PRIMARY},
+            "cameras":cameras,
+            "api":{"previews":{"cameras":{"garage":{},"slow":{}}}}
+        })
+        .to_string(),
+    )?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let _bridge = start(&config, &client, &origin).await?;
+    discovered(&client, &format!("{origin}/api/inventory")).await;
+    let slow_started = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(started) = slow.snapshot_requests.lock().unwrap().first().copied() {
+                break started;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let started = Instant::now();
+    let jpeg = client
+        .get(format!("{origin}/api/cameras/garage/preview"))
+        .query(&[
+            ("refresh", "true"),
+            ("resize", r#"{"width":640,"height":360}"#),
+        ])
+        .bearer_auth(PRIMARY)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let elapsed = started.elapsed();
+    eprintln!("Fresh garage preview completed in {elapsed:?}");
+    assert_eq!(jpeg.as_ref(), sub.as_slice());
+    assert!(
+        slow_started.elapsed() < slow.snapshot_delay,
+        "fresh garage request waited {elapsed:?} for the other camera"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires Mosquitto on PATH; BRIDGE_TEST_VALKEY_URL enables the Valkey run"]
 async fn background_previews_are_authenticated_and_wait_for_each_image() -> Result<()> {
     let directory = tempfile::tempdir()?;

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex, Semaphore, watch},
     task::JoinSet,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -118,10 +118,11 @@ pub(super) fn store(config: &Config) -> Result<Option<Arc<Valkey>>> {
 pub(super) fn prepare(
     config: &Config,
     devices: &BTreeMap<String, Device>,
-    slots: Arc<Semaphore>,
+    background_slots: Arc<Semaphore>,
     stop: CancellationToken,
     store: Option<Arc<Valkey>>,
 ) -> Result<Previews> {
+    let request_slots = Arc::new(Semaphore::new(1));
     Ok(config
         .cameras
         .iter()
@@ -140,12 +141,13 @@ pub(super) fn prepare(
                     interval: Duration::from_millis(profile.interval_ms),
                     cache_id: format!("{origin:x}"),
                     store: store.clone(),
-                    slots: slots.clone(),
+                    background_slots: background_slots.clone(),
+                    request_slots: request_slots.clone(),
                     stop: stop.clone(),
                     state: watch::channel(StateOfPreview::default()).0,
                     sub_state: watch::channel(StateOfPreview::default()).0,
                     native_sizes: Mutex::new(None),
-                    in_flight: Mutex::new(()),
+                    in_flight: Arc::default(),
                 }),
             ))
         })
@@ -209,12 +211,22 @@ pub(super) struct Preview {
     interval: Duration,
     cache_id: String,
     store: Option<Arc<Valkey>>,
-    slots: Arc<Semaphore>,
+    background_slots: Arc<Semaphore>,
+    request_slots: Arc<Semaphore>,
     stop: CancellationToken,
     state: watch::Sender<StateOfPreview>,
     sub_state: watch::Sender<StateOfPreview>,
     native_sizes: Mutex<Option<CachedSizes>>,
-    in_flight: Mutex<()>,
+    in_flight: Arc<Mutex<()>>,
+}
+
+impl Api {
+    pub(crate) fn snapshot_lock(&self, camera: &str) -> Arc<Mutex<()>> {
+        self.previews
+            .get(camera)
+            .map(|preview| preview.in_flight.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Preview {
@@ -319,9 +331,19 @@ impl Preview {
         requested_at: Option<Instant>,
     ) -> Option<Frame> {
         let frames = self.frames(stream);
+        // Queued background polls leave the camera free for a fresh request.
+        let background_slot = if requested_at.is_none() {
+            tokio::select! {
+                _ = self.stop.cancelled() => return None,
+                slot = self.background_slots.acquire() => Some(slot.ok()?),
+            }
+        } else {
+            None
+        };
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let _lock = tokio::select! {
             _ = self.stop.cancelled() => return None,
-            lock = self.in_flight.lock() => lock,
+            result = timeout_at(deadline, self.in_flight.lock()) => result.ok()?,
         };
         let identity = self.hub.get()?.identity(&self.camera_id).map(|v| v.value);
         {
@@ -333,13 +355,18 @@ impl Preview {
                 return current.succeeded.then(|| current.frame.clone()).flatten();
             }
         }
+        // Only a viewer that still needs a capture takes the shared request slot.
+        let slot = match background_slot {
+            Some(slot) => slot,
+            None => tokio::select! {
+                _ = self.stop.cancelled() => return None,
+                result = timeout_at(deadline, self.request_slots.acquire()) => result.ok()?.ok()?,
+            },
+        };
         let started = Instant::now();
         let frame = tokio::select! {
             _ = self.stop.cancelled() => return None,
-            result = timeout(CAPTURE_TIMEOUT, async {
-                let _slot = self.slots.acquire().await?;
-                self.device.capture_jpeg(stream).await
-            }) => {
+            result = timeout_at(deadline, self.device.capture_jpeg(stream)) => {
                 let result = result.map_err(anyhow::Error::from).and_then(|result| result)
                     .and_then(|(jpeg,captured_at)| Frame::new(jpeg,captured_at).ok_or_else(|| anyhow::anyhow!("invalid preview JPEG")));
                 match result {
@@ -353,6 +380,7 @@ impl Preview {
                 }
             },
         };
+        drop(slot);
         if self.hub.get()?.identity(&self.camera_id).map(|v| v.value) != identity {
             return None;
         }
@@ -582,7 +610,7 @@ pub(super) async fn get(
         );
     };
     let frame = if let Some(size) = resize {
-        match size.apply(frame, main_size, &preview.slots).await {
+        match size.apply(frame, main_size, &preview.request_slots).await {
             Ok(frame) => frame,
             Err(ResizeError::InvalidSize) => return invalid_size(),
             Err(ResizeError::Image) => {

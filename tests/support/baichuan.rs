@@ -59,6 +59,7 @@ pub struct Camera {
     pub wifi_xml: Mutex<Option<String>>,
     pub speaker_volume: Mutex<Option<u8>>,
     pub drop_storage_reads: AtomicUsize,
+    pub uid: Option<&'static str>,
     pub drop_uid_reply: AtomicBool,
     pub storage_attempts: AtomicUsize,
     pub drop_move_reply: AtomicBool,
@@ -725,7 +726,7 @@ impl Camera {
                 String::new()
             }
             80 => self.version_info.lock().unwrap().clone().unwrap_or_else(|| "<body><VersionInfo><name>Test Camera</name><itemNo>CAM-001</itemNo><hardwareVersion>IPC_NT1NO24MP</hardwareVersion><firmwareVersion>v3.1.0.6198_2604102075</firmwareVersion><serialNumber>FIXTURE-SERIAL</serialNumber></VersionInfo></body>".into()),
-            114 => "<body><Uid><uid>952700FIXTURE0001</uid></Uid></body>".into(),
+            114 => format!("<body><Uid><uid>{}</uid></Uid></body>", self.uid.unwrap_or("952700FIXTURE0001")),
             289 => self.spotlight_xml.lock().unwrap().clone().unwrap_or_else(|| {
                 "<body><FloodlightTask><channel>0</channel><alarmMode>1</alarmMode><enable>1</enable><brightness_cur>20</brightness_cur><detectType>people,dog_cat</detectType></FloodlightTask></body>".into()
             }),

@@ -20,7 +20,7 @@ use rumqttc::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Semaphore, broadcast, mpsc, oneshot},
+    sync::{Mutex, Semaphore, broadcast, mpsc, oneshot},
     time::{interval, sleep},
 };
 use tokio_util::sync::CancellationToken;
@@ -67,6 +67,7 @@ pub struct CameraCommands {
     pub control: ControlHandle,
     pub device: Device,
     pub snapshot_slot: Arc<Semaphore>,
+    pub snapshot_lock: Arc<Mutex<()>>,
     pub snapshot_max_payload_bytes: usize,
 }
 
@@ -375,6 +376,7 @@ async fn run_command(
             let (key, error) = match snapshot::capture(
                 &services.device,
                 &services.snapshot_slot,
+                &services.snapshot_lock,
                 budget,
                 request_id,
                 correlation.clone(),
